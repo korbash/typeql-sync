@@ -1,0 +1,33 @@
+{
+  "entries": {
+    "raw.ORDERS": {
+      "generation": 0,
+      "branches": [
+        {
+          "version": 0,
+          "schema_version": 31,
+          "table": "RAW_ORDERS_DELETED",
+          "fields": []
+        },
+        {
+          "version": 1,
+          "schema_version": 41,
+          "table": "RAW_ORDERS_V1",
+          "fields": [
+            { "name": "amount", "type": "decimal" }
+          ],
+          "forbid": ["discount"]
+        },
+        {
+          "version": 2,
+          "schema_version": 52,
+          "table": "RAW_ORDERS_V2",
+          "fields": [
+            { "name": "amount", "type": "decimal" },
+            { "name": "discount", "type": "decimal", "nullable": true }
+          ]
+        }
+      ]
+    }
+  }
+}

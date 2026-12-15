@@ -1,0 +1,10 @@
+/target
+/.typeql-sync
+/pilot/
+/ORCHESTRATOR.md
+/release/dist/
+.env
+.env.*
+*.pem
+*.p8
+__pycache__/

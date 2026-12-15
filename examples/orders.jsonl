@@ -1,0 +1,8 @@
+{"id": 1, "revision": 10, "amount": "150.00"}
+{"id": 2, "revision": 11, "amount": "90.50", "discount": "5.00"}
+{"id": 3, "revision": 12, "amount": "40.00"}
+{"id": 4, "revision": 13, "_deleted": true}
+{"id": 5, "revision": 14, "amount": "10.00", "discount": "0.00"}
+{"id": 6, "revision": 15, "amount": "0.00"}
+{"id": 1, "revision": 10, "_version": 99, "amount": null, "payload": {"что угодно": [1, 2, 3]}}
+{"id": 7, "revision": 16, "amount": "77.70", "discount": null}
