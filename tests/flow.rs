@@ -8,12 +8,15 @@
 //! * повтор старой пары с неизвестной нагрузкой и новая ревизия с прежними значениями;
 //! * неизвестная форма новой пары: отказ без публикации, прогресс не двинулся,
 //!   строки отказавшего опроса не потеряны;
+//! * появление V2 через поле с `default`: старая пара остаётся в V1, новая — в V2;
 //! * исчезновение строки без ложного удаления и явный Deleted в окне;
 //! * `--all`: отказ одного входа не мешает соседнему.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use tempfile::TempDir;
+use typeql_sync::local;
+use typeql_sync::model::{Id, Revision};
 
 const BIN: &str = env!("CARGO_BIN_EXE_typeql-sync");
 
@@ -312,4 +315,97 @@ fn независимые_входы_при_отказе_одного() {
     run.has("принято, всего принято поставок 1");
     run.has("raw.BAD");
     run.has("revision");
+}
+
+/// Пример со скидкой из README §4. На той же позиции появилась V2: та же
+/// нагрузка плюс `discount` с `default`, поэтому форма без скидки подходит
+/// обеим версиям. Известная пара пропускается до разбора нагрузки и остаётся
+/// в V1 даже с изменённой нагрузкой, а новая пара того же ID с теми же
+/// значениями уходит в V2 по правилу `latest`.
+#[test]
+fn новая_версия_через_default_не_переносит_старую_пару() {
+    // V1: только `amount`. V2 добавляет `discount DEFAULT 0`.
+    let with_v2 = |v2: bool| {
+        let mut branches = serde_json::json!([
+            { "version": 1, "schema_version": 5, "table": "T_V1",
+              "fields": [{ "name": "amount", "type": "int" }] }
+        ]);
+        if v2 {
+            branches.as_array_mut().unwrap().push(serde_json::json!(
+                { "version": 2, "schema_version": 6, "table": "T_V2", "fields": [
+                    { "name": "amount", "type": "int" },
+                    { "name": "discount", "type": "int", "default": 0 }
+                ] }
+            ));
+        }
+        serde_json::json!({ "entries": { "raw.T": { "generation": 0, "branches": branches } } })
+    };
+
+    let case = Case::new(&one_entry("raw.T", "rows.jsonl"), with_v2(false));
+    let old = r#"{"id": 1, "revision": 1, "amount": 5}"#;
+    let other = r#"{"id": 2, "revision": 1, "amount": 7}"#;
+    case.rows("rows.jsonl", &[old, other]);
+    case.run(&["raw.T"])
+        .code(0)
+        .has("read=2 repeated=0 new=2 rejected=0 blocks=1 [v1=2]")
+        .has("принято, всего принято поставок 1");
+
+    // Объявлена V2. Старая пара (1, 1) приходит с изменённой нагрузкой,
+    // подходящей обеим версиям, — она пропущена без разбора полей. Новая
+    // пара (1, 2) с прежними значениями подходит обеим и выбирает V2.
+    case.write(
+        "sync.contracts.json",
+        &serde_json::to_string_pretty(&with_v2(true)).expect("контракты с V2"),
+    );
+    case.rows(
+        "rows.jsonl",
+        &[
+            r#"{"id": 1, "revision": 1, "amount": 9}"#,
+            other,
+            r#"{"id": 1, "revision": 2, "amount": 5}"#,
+        ],
+    );
+    case.run(&["raw.T"])
+        .code(0)
+        .has("read=3 repeated=2 new=1 rejected=0 blocks=1 [v2=1]")
+        .has("принято, всего принято поставок 2");
+
+    // Повтор обеих ревизий того же ID, причём старая — в форме, которой нет
+    // ни в одной ветви: известная пара пропускается до разбора нагрузки.
+    case.rows(
+        "rows.jsonl",
+        &[
+            r#"{"id": 1, "revision": 1, "сумма": "???"}"#,
+            other,
+            r#"{"id": 1, "revision": 2, "amount": 5}"#,
+        ],
+    );
+    case.run(&["raw.T"])
+        .code(0)
+        .has("read=3 repeated=3 new=0 rejected=0 blocks=0 []")
+        .has("без поставки");
+
+    // Физические строки: старая пара осталась в V1 с принятым значением 5,
+    // новая пара — одна строка V2 со скидкой из `default`.
+    let v1 = local::accepted_rows(case.state.path(), "raw.T", 1).expect("строки V1");
+    assert_eq!(
+        v1.iter()
+            .map(|r| (r.id.clone(), r.revision.clone(), r.values.clone()))
+            .collect::<Vec<_>>(),
+        vec![
+            (Id::Int(1), Revision::Int(1), vec![serde_json::json!(5)]),
+            (Id::Int(2), Revision::Int(1), vec![serde_json::json!(7)]),
+        ]
+    );
+    let v2 = local::accepted_rows(case.state.path(), "raw.T", 2).expect("строки V2");
+    assert_eq!(
+        v2.iter()
+            .map(|r| (r.id.clone(), r.revision.clone(), r.values.clone()))
+            .collect::<Vec<_>>(),
+        vec![(
+            Id::Int(1),
+            Revision::Int(2),
+            vec![serde_json::json!(5), serde_json::json!(0)]
+        )]
+    );
 }

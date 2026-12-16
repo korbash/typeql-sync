@@ -91,6 +91,19 @@ function sync.rows(n)
     return unit("rows", n, "sync.rows")
 end
 
+-- Час — та же временная шкала, что и секунды: sync.hours(1) == sync.seconds(3600).
+-- Умножение проверяем до его выполнения, чтобы не получить тихое переполнение.
+local HOUR = 3600
+function sync.hours(n)
+    if not is_int(n) or n < 0 then
+        fail("sync.hours: ожидается целое неотрицательное число, получено %s", tostring(n))
+    end
+    if n > math.maxinteger // HOUR then
+        fail("sync.hours: %s слишком велико", tostring(n))
+    end
+    return unit("seconds", n * HOUR, "sync.hours")
+end
+
 -- Размер в байтах: sync.mib(16) = 16 * 1024 * 1024. Без переполнения.
 local MIB = 1024 * 1024
 function sync.mib(n)
@@ -117,8 +130,51 @@ local function check_overlap(what, v)
     if getmetatable(v) == UNIT then
         return { unit = rawget(v, "unit"), value = rawget(v, "value") }
     end
-    fail("%s: overlap — число, sync.seconds(n) или sync.rows(n), получено %s",
+    fail("%s: overlap — число, sync.seconds(n), sync.hours(n) или sync.rows(n), получено %s",
         what, type(v))
+end
+
+-- параметры входа: поле чтения и режим ревизии ------------------------------
+
+-- Новые параметры относятся к курсору и к генерации ревизии. Их поддерживают
+-- только источники с произвольной выборкой полей: PostgreSQL и JSON Lines.
+-- Для Kafka диапазон задают смещения, у MongoDB и своего API выборка иная.
+local INPUT_SOURCES = { postgres = true, json = true }
+
+local function check_input_source(b, name, what)
+    if not INPUT_SOURCES[rawget(b, "source")] then
+        fail("%s: %s поддержан только для PostgreSQL и JSON Lines (%s)",
+            name, what, origin(b))
+    end
+end
+
+-- `by` — имя одного выходного поля запроса, по умолчанию "revision".
+local function check_by(b, name, v)
+    if v == nil then
+        return nil
+    end
+    if type(v) ~= "string" then
+        fail("%s: by = %s, ожидается имя выходного поля строкой (%s)",
+            name, type(v), origin(b))
+    end
+    check_name(name .. ": by", v)
+    check_input_source(b, name, "by")
+    return v
+end
+
+-- `revision = "batch"` — единственное допустимое значение: режим генерации
+-- одной ревизии на поставку. Готовую ревизию задаёт сам запрос.
+local function check_revision(b, name, v)
+    if v == nil then
+        return false
+    end
+    if v ~= "batch" then
+        fail('%s: revision = %s, допустимо только "batch" — режим генерации '
+            .. "ревизии поставки; готовую ревизию выбирает сам запрос (%s)",
+            name, tostring(v), origin(b))
+    end
+    check_input_source(b, name, 'revision = "batch"')
+    return true
 end
 
 -- цепочка задания ------------------------------------------------------------
@@ -158,21 +214,21 @@ local function once(b, field, name)
     end
 end
 
-function builder:full(extra)
+-- Полное чтение: перекрытия и курсора нет, но режим ревизии применим.
+function builder:full(opts)
     local b = step(self, "full")
     once(b, "mode", "full")
-    if extra ~= nil then
-        fail("full: параметров нет; перекрытие и верхняя граница задаются "
-            .. "только в incremental (%s)", origin(b))
-    end
+    opts = check_opts("full", opts, { revision = true })
     b.mode = "full"
+    b.batch_revision = check_revision(b, "full", opts.revision)
     return b
 end
 
 function builder:incremental(opts)
     local b = step(self, "incremental")
     once(b, "mode", "incremental")
-    opts = check_opts("incremental", opts, { overlap = true, upper = true })
+    opts = check_opts("incremental", opts,
+        { overlap = true, upper = true, by = true, revision = true })
     local upper = opts.upper
     if upper == nil then
         upper = "max"
@@ -180,9 +236,25 @@ function builder:incremental(opts)
         fail('incremental: upper = %s, допустимы "max" и "now" (%s)',
             tostring(upper), origin(b))
     end
+    local by = check_by(b, "incremental", opts.by)
+    local batch_revision = check_revision(b, "incremental", opts.revision)
+    -- В режиме генерации колонки revision на входе нет: читать по ней нельзя,
+    -- а умолчание by = "revision" здесь неприменимо.
+    if batch_revision then
+        if by == nil then
+            fail('incremental: revision = "batch" требует явный by из входных '
+                .. "данных, например by = \"id\": колонки revision в источнике нет (%s)",
+                origin(b))
+        elseif by == "revision" then
+            fail('incremental: by = "revision" несовместим с revision = "batch": '
+                .. "ревизию назначает загрузчик (%s)", origin(b))
+        end
+    end
     b.mode = "incremental"
     b.overlap = check_overlap("incremental", opts.overlap)
     b.upper = upper
+    b.by = by
+    b.batch_revision = batch_revision
     return b
 end
 
@@ -360,7 +432,7 @@ return setmetatable({}, {
         local v = sync[k]
         if v == nil then
             fail("sync.%s: неизвестно; поддержаны postgres, kafka, mongo, connector, json, "
-                .. "snowflake, clickhouse, seconds, rows, mib",
+                .. "snowflake, clickhouse, seconds, hours, rows, mib",
                 tostring(k))
         end
         return v

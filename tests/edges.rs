@@ -14,6 +14,7 @@ fn pg_query_job(sql: &str) -> Job {
         batch: Batch::default(),
         versions: VersionOpts::default(),
         target: Default::default(),
+        input: Default::default(),
     }
 }
 

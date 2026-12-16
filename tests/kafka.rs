@@ -39,6 +39,7 @@ fn job(topic: &str, initial_snapshot: bool, read: usize) -> Job {
         },
         versions: VersionOpts::default(),
         target: Default::default(),
+        input: Default::default(),
     }
 }
 
@@ -725,6 +726,160 @@ fn real_broker_roundtrip() {
     let bounds2 = src.read(&plan2, &mut sink2).expect("чтение 2");
     assert!(sink2.pages.is_empty());
     assert_eq!(bounds2.offsets, bounds.offsets);
+}
+
+// ---------------------------------------------------------------------------
+// Сквозная проверка через настоящий CLI: Kafka (MockCluster) → engine → Local
+// ---------------------------------------------------------------------------
+
+/// Рабочий каталог сквозного прогона: конфиг, контракты и своё состояние.
+/// Адрес MockCluster уходит только дочернему процессу (`TYPEQL_SYNC_EVENTS`),
+/// окружение самого теста не меняется. Внешних систем нет.
+struct Cli {
+    dir: tempfile::TempDir,
+    state: tempfile::TempDir,
+    brokers: String,
+}
+
+struct Run {
+    code: i32,
+    out: String,
+    err: String,
+}
+
+impl Run {
+    fn has(&self, needle: &str) -> &Run {
+        assert!(
+            self.out.contains(needle) || self.err.contains(needle),
+            "в выводе нет {needle:?}\nкод {}\nstdout:\n{}\nstderr:\n{}",
+            self.code,
+            self.out,
+            self.err
+        );
+        self
+    }
+}
+
+impl Cli {
+    fn new(brokers: &str, topic: &str) -> Cli {
+        let cli = Cli {
+            dir: tempfile::tempdir().expect("каталог конфигурации"),
+            state: tempfile::tempdir().expect("каталог состояния"),
+            brokers: brokers.to_string(),
+        };
+        let lua = format!(
+            "return {{ [\"raw.EVENTS\"] = sync.kafka(\"events\"):topic(\"{topic}\")\
+             :initial_snapshot():batch {{ read = 1000, write = 10 }} }}"
+        );
+        let contracts = serde_json::json!({ "entries": { "raw.EVENTS": {
+            "generation": 0,
+            "branches": [
+                { "version": 0, "schema_version": 3, "table": "RAW_EVENTS_DELETED", "fields": [] },
+                { "version": 1, "schema_version": 5, "table": "RAW_EVENTS_V1",
+                  "fields": [{ "name": "amount", "type": "int" }] }
+            ]
+        }}});
+        std::fs::write(cli.dir.path().join("sync.lua"), lua).expect("конфиг");
+        std::fs::write(
+            cli.dir.path().join("sync.contracts.json"),
+            serde_json::to_string(&contracts).expect("контракты"),
+        )
+        .expect("контракты");
+        cli
+    }
+
+    fn run(&self) -> Run {
+        let o = std::process::Command::new(env!("CARGO_BIN_EXE_typeql-sync"))
+            .current_dir(self.dir.path())
+            .arg("sync.lua")
+            .arg("raw.EVENTS")
+            .arg("--state")
+            .arg(self.state.path())
+            // Только дочерний процесс: глобальные переменные теста не трогаем.
+            .env("TYPEQL_SYNC_EVENTS", &self.brokers)
+            .output()
+            .expect("запуск typeql-sync");
+        Run {
+            code: o.status.code().unwrap_or(-1),
+            out: String::from_utf8_lossy(&o.stdout).into_owned(),
+            err: String::from_utf8_lossy(&o.stderr).into_owned(),
+        }
+    }
+
+    fn json(&self, rel: &str) -> serde_json::Value {
+        let path = self.state.path().join("entries/raw.EVENTS/g0").join(rel);
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("чтение {}: {e}", path.display()));
+        serde_json::from_str(&text).expect("JSON состояния")
+    }
+}
+
+/// README §3 и `docs/incremental.md`: начальный снимок, затем диапазон [8, 11)
+/// из одних повторов. Движение смещений обязано дать ровно одну пустую дельту
+/// с одной пустой зарегистрированной частью и позицией 11. Третий запуск при
+/// том же конце журнала поставки не создаёт.
+#[test]
+fn cli_empty_delta_for_repeats_moves_offsets() {
+    let cluster = MockCluster::new(1).expect("mock");
+    let brokers = cluster.bootstrap_servers();
+    cluster.create_topic("cli", 1, 1).expect("тема");
+    let first: Vec<Option<String>> = (0..8).map(|i| Some(body(i, i * 100))).collect();
+    let refs: Vec<Option<&str>> = first.iter().map(|s| s.as_deref()).collect();
+    produce(&brokers, "cli", 0, &refs);
+
+    let cli = Cli::new(&brokers, "cli");
+
+    // 1. Начальный снимок: восемь состояний V1, части всех объявленных ветвей.
+    let snapshot = cli.run();
+    assert_eq!(snapshot.code, 0, "stderr:\n{}", snapshot.err);
+    snapshot.has("read=8 repeated=0 new=8 rejected=0");
+    snapshot.has("принято, всего принято поставок 1");
+    assert_eq!(cli.json("accepted.json")["position"]["offsets"]["0"], 8);
+
+    // 2. Диапазон [8, 11): только повторы уже принятых пар.
+    produce(
+        &brokers,
+        "cli",
+        0,
+        &[
+            Some(&body(1, 100)),
+            Some(&body(2, 200)),
+            Some(&body(3, 300)),
+        ],
+    );
+    let delta = cli.run();
+    assert_eq!(delta.code, 0, "stderr:\n{}", delta.err);
+    delta.has("read=3 repeated=3 new=0 rejected=0 blocks=0 []");
+    delta.has("принято, всего принято поставок 2");
+
+    let accepted = cli.json("accepted.json");
+    assert_eq!(accepted["position"]["offsets"]["0"], 11);
+    assert_eq!(
+        accepted["batches"],
+        serde_json::json!(["1", "2"]),
+        "ровно две принятые поставки: снимок и одна пустая дельта"
+    );
+
+    // Пустая дельта: одна зарегистрированная часть без строк и без блоков.
+    let batch = cli.json("batches/2/batch.json");
+    assert_eq!(batch["kind"], "delta");
+    assert_eq!(batch["position"]["offsets"]["0"], 11);
+    assert_eq!(batch["pairs"], serde_json::json!([]));
+    let parts = batch["parts"].as_array().expect("части поставки");
+    assert_eq!(parts.len(), 1, "ожидалась одна пустая часть: {parts:?}");
+    assert_eq!(parts[0]["rows"], 0);
+    assert_eq!(parts[0]["blocks"], 0);
+
+    // 3. Тот же конец журнала: смещения не двинулись, поставки нет.
+    let again = cli.run();
+    assert_eq!(again.code, 0, "stderr:\n{}", again.err);
+    again.has("read=0 repeated=0 new=0 rejected=0 blocks=0 []");
+    again.has("без поставки, позиция сохранена, всего принято поставок 2");
+    assert_eq!(cli.json("accepted.json")["position"]["offsets"]["0"], 11);
+    assert_eq!(
+        cli.json("accepted.json")["batches"],
+        serde_json::json!(["1", "2"])
+    );
 }
 
 #[test]

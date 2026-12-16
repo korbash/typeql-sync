@@ -8,7 +8,7 @@ use crate::routing::{Routed, Router};
 use crate::source::{self, Flow, PageSink, Source};
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
 /// Сколько раз опрашиваем долгую проверку, прежде чем оставить исход неизвестным.
@@ -102,6 +102,9 @@ struct Collector<'a> {
     parts: BTreeMap<i64, Part>,
     /// Принятые пары окна + уже отобранные в этой попытке, включая сброшенные блоки.
     seen: PairSet,
+    batch_revision: Option<i64>,
+    batch_seen: HashMap<Id, LogicalState>,
+    batch_latest: HashMap<Id, Option<LogicalState>>,
     stats: Stats,
     /// Причина остановки входа. Молчаливой потери записи не допускаем.
     halt: Option<String>,
@@ -253,9 +256,14 @@ impl<'a> Collector<'a> {
 
     fn take(&mut self, mut rec: Record) -> Result<()> {
         self.stats.read += 1;
+        if let Some(revision) = self.batch_revision
+            && rec.revision != Revision::Int(revision)
+        {
+            bail!("источник вернул ревизию, отличную от закреплённой ревизии batch");
+        }
         let pair = rec.pair();
         // Известную пару пропускаем ДО разбора нагрузки и выбора ветви.
-        if self.seen.contains(&pair) {
+        if self.batch_revision.is_none() && self.seen.contains(&pair) {
             self.stats.repeated += 1;
             return Ok(());
         }
@@ -294,6 +302,34 @@ impl<'a> Collector<'a> {
                 schema_version,
                 values,
             } => {
+                if self.batch_revision.is_some() {
+                    let schema = self
+                        .branches
+                        .iter()
+                        .find(|b| b.version == version && b.schema_version == schema_version)
+                        .context("не найден формат для сравнения состояния")?;
+                    let state = LogicalState::new(schema, &values)?;
+                    if let Some(old) = self.batch_seen.get(&rec.id) {
+                        if old != &state {
+                            bail!("разные состояния одного ID в одном срезе");
+                        }
+                        self.stats.repeated += 1;
+                        return Ok(());
+                    }
+                    // Сравниваем до перемещения состояния в учёт `batch_seen`:
+                    // копия всего `LogicalState` для этого не нужна.
+                    let unchanged = self
+                        .batch_latest
+                        .get(&rec.id)
+                        .context("неполный ответ latest")?
+                        .as_ref()
+                        == Some(&state);
+                    self.batch_seen.insert(rec.id.clone(), state);
+                    if unchanged {
+                        self.stats.repeated += 1;
+                        return Ok(());
+                    }
+                }
                 let row = PhysicalRow {
                     batch_id: self.batch_id.clone(),
                     id: rec.id.clone(),
@@ -301,7 +337,11 @@ impl<'a> Collector<'a> {
                     values,
                 };
                 self.push_row(version, schema_version, row)?;
-                self.seen.insert(pair);
+                // В режиме batch повторы отсекает учёт по `id`, пары не нужны:
+                // множество не растёт на всю поставку.
+                if self.batch_revision.is_none() {
+                    self.seen.insert(pair);
+                }
                 self.stats.new += 1;
                 *self.stats.per_version.entry(version).or_insert(0) += 1;
             }
@@ -328,10 +368,23 @@ impl<'a> Collector<'a> {
 
 impl<'a> PageSink for Collector<'a> {
     fn known(&self, pair: &Pair) -> bool {
-        self.seen.contains(pair)
+        self.batch_revision.is_none() && self.seen.contains(pair)
     }
 
     fn page(&mut self, rows: Vec<Record>) -> Result<Flow> {
+        if !rows.is_empty() {
+            self.stats.pages += 1;
+        }
+        if self.batch_revision.is_some() {
+            let ids: Vec<Id> = rows.iter().map(|r| r.id.clone()).collect();
+            let latest = self.tq.latest(&self.attempt, &ids)?;
+            for id in &ids {
+                if !latest.contains_key(id) {
+                    bail!("неполный ответ latest");
+                }
+            }
+            self.batch_latest = latest;
+        }
         for rec in rows {
             self.take(rec)?;
             if self.halt.is_some() {
@@ -387,10 +440,12 @@ fn run_inner(
     job: &Job,
     embedded: Option<(&dyn Destination, &str)>,
 ) -> Result<JobReport> {
+    job.input.validate(&job.source, &job.mode)?;
     let dest_id = embedded.map(|(_, id)| id);
     // Охват окна решается здесь, а не коннектором: полное чтение и Kafka сверяют
     // пары со всей принятой историей, иначе уже принятое состояние ушло бы повторно.
     let scope = match (&job.mode, &job.source) {
+        _ if job.input.batch_revision || job.input.by() != "revision" => WindowScope::All,
         (Mode::Full, _) | (_, SourceSpec::Kafka { .. }) => WindowScope::All,
         _ => WindowScope::FromB,
     };
@@ -406,7 +461,7 @@ fn run_inner(
     //    и до открытия источника: подключаться к данным раньше исхода нечего.
     if let Some(pending) = win.pending.clone() {
         if pending.published {
-            let out = settle(tq, tq.status(&pending.attempt_id)?)?;
+            let out = settle(tq, &pending.attempt_id, tq.status(&pending.attempt_id)?)?;
             match out {
                 Outcome::Accepted(_) => win = tq.overlap(&req)?,
                 other => {
@@ -424,27 +479,37 @@ fn run_inner(
             win = tq.overlap(&req)?;
         }
     }
-    if !win.complete {
-        bail!("окно принятых пар отдано не полностью: считать отсутствующие пары новыми нельзя");
-    }
-    if win.branches.is_empty() {
-        bail!("для входа не объявлено ни одной ветви");
-    }
-
     // 2. Привязка позиции. Смена источника, объекта, подключения или охвата
     //    делает прежние B, H и смещения бессмысленными: продолжать по ним —
     //    значит потерять данные. Пустая привязка — позиция прежних версий.
     let binding = binding_of(job, dest_id);
-    if let Some(pos) = &win.position
-        && !pos.binding.is_empty()
-        && pos.binding != binding
-    {
-        bail!(
-            "принятая позиция поколения {} сохранена для другой привязки:\n  принято: {}\n  сейчас:  {}\nпродолжение по ней потеряет данные: верните прежнюю настройку или откройте новое поколение входа",
-            win.generation,
-            pos.binding,
-            binding
-        );
+    if let Some(pos) = &win.position {
+        let saved_by = pos.cursor.by.as_deref().filter(|by| *by != "revision");
+        let current_by = (job.input.by() != "revision").then_some(job.input.by());
+        let binding_differs = pos.binding != binding
+            && (!pos.binding.is_empty() || job.input.batch_revision || current_by.is_some());
+        if binding_differs
+            || saved_by != current_by
+            || pos.batch_revision.is_some() != job.input.batch_revision
+        {
+            bail!(
+                "принятая позиция поколения {} сохранена для другой привязки или режима; продолжение невозможно",
+                win.generation
+            );
+        }
+    }
+
+    // В режиме batch новизну определяет сравнение состояний по `id`, пары окна
+    // в отборе не участвуют. Освобождаем их сразу после разбора позиции, не
+    // удерживая всю поставку.
+    if job.input.batch_revision {
+        drop(std::mem::take(&mut win.pairs));
+    }
+    if !job.input.batch_revision && !win.complete {
+        bail!("окно принятых пар отдано не полностью: считать отсутствующие пары новыми нельзя");
+    }
+    if win.branches.is_empty() {
+        bail!("для входа не объявлено ни одной ветви");
     }
 
     // 3. Границы опроса. Источник открываем только после разбора незавершённой
@@ -465,12 +530,21 @@ fn run_inner(
     };
 
     // 4. Попытка: идентификатор известен до записи и до finish.
-    let prepared = tq.prepare(&PrepareRequest {
+    let batch_revision = if job.input.batch_revision {
+        Some(next_batch_revision(win.position.as_ref())?)
+    } else {
+        None
+    };
+    let prepare_request = PrepareRequest {
         entry: job.entry.clone(),
         generation: win.generation,
         expected: win.position.clone(),
         branches: win.branches.iter().map(|b| b.version).collect(),
-    })?;
+    };
+    let prepared = match batch_revision {
+        Some(r) => tq.prepare_batch(&prepare_request, r)?,
+        None => tq.prepare(&prepare_request)?,
+    };
 
     let branches = if prepared.formats.is_empty() {
         win.branches.clone()
@@ -493,6 +567,9 @@ fn run_inner(
         branches,
         parts: BTreeMap::new(),
         seen: std::mem::take(&mut win.pairs),
+        batch_revision,
+        batch_seen: HashMap::new(),
+        batch_latest: HashMap::new(),
         stats: Stats::default(),
         halt: None,
     };
@@ -589,6 +666,8 @@ fn run_inner(
     };
 
     // 9. Публикация и приём.
+    let mut cursor = src.cursor_state();
+    cursor.by = (job.input.by() != "revision").then(|| job.input.by().to_owned());
     let position = Position {
         b: next_b,
         h: next_h,
@@ -596,6 +675,8 @@ fn run_inner(
         batches: prev.batches + 1,
         snapshot_done: true,
         binding,
+        cursor,
+        batch_revision,
     };
     let fin = FinishRequest {
         attempt_id: prepared.attempt_id.clone(),
@@ -611,7 +692,7 @@ fn run_inner(
             format!("потерян ответ finish попытки {}: {e}", prepared.attempt_id)
         })?,
     };
-    let outcome = settle(tq, out)?;
+    let outcome = settle(tq, &prepared.attempt_id, out)?;
     Ok(JobReport {
         entry: job.entry.clone(),
         stats,
@@ -647,19 +728,22 @@ fn close_parts(col: &mut Collector, wanted: &[i64]) -> Result<Vec<PartSummary>> 
 }
 
 /// Дождаться исхода длительной проверки. Повторное чтение ничего не публикует.
-fn settle(tq: &dyn Typeql, out: Outcome) -> Result<Outcome> {
-    let mut out = out;
-    for _ in 0..STATUS_POLLS {
+fn settle(tq: &dyn Typeql, attempt_id: &str, mut out: Outcome) -> Result<Outcome> {
+    for poll in 0..=STATUS_POLLS {
         match &out {
-            Outcome::Checking { attempt_id } => {
-                let id = attempt_id.clone();
+            Outcome::Checking { attempt_id: id } | Outcome::Rejected { attempt_id: id, .. }
+                if id != attempt_id =>
+            {
+                bail!("ответ относится к другой попытке")
+            }
+            Outcome::Checking { .. } if poll < STATUS_POLLS => {
                 std::thread::sleep(STATUS_PAUSE);
-                out = tq.status(&id)?;
+                out = tq.status(attempt_id)?;
             }
             _ => return Ok(out),
         }
     }
-    Ok(out)
+    unreachable!()
 }
 
 /// Независимые входы: поток на вход. Отказ одного не останавливает другие.
@@ -751,6 +835,7 @@ mod tests {
                 path: path.to_path_buf(),
             },
             mode: Mode::Full,
+            input: Default::default(),
             batch: Batch {
                 read: 2,
                 write: 1000,

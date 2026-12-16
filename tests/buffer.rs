@@ -55,6 +55,7 @@ fn job(path: &Path, write: usize, bytes: Option<usize>) -> Job {
         },
         versions: VersionOpts::default(),
         target: Target::Local,
+        input: Default::default(),
     }
 }
 

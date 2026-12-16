@@ -64,11 +64,14 @@ pub const HASH_BLOCK_ROWS: usize = 4096;
 // ---------------------------------------------------------------------------
 
 fn hex32(d: [u8; 32]) -> String {
-    let mut s = String::with_capacity(64);
-    for b in d {
-        s.push_str(&format!("{b:02x}"));
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = [0u8; 64];
+    for (i, b) in d.iter().enumerate() {
+        out[2 * i] = DIGITS[(b >> 4) as usize];
+        out[2 * i + 1] = DIGITS[(b & 0x0f) as usize];
     }
-    s
+    // Все байты из таблицы — ASCII, поэтому срез корректный UTF-8.
+    String::from_utf8(out.to_vec()).expect("hex-цифры ASCII")
 }
 
 /// `H(s)`: SHA-256 от байтов UTF-8, 64 шестнадцатеричные цифры нижнего регистра.

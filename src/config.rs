@@ -13,8 +13,8 @@
 //! применяются только там, где они объявлены в README §1.
 
 use crate::model::{
-    Batch, Config, Job, MatchMode, Mode, Overlap, SourceSpec, Target, UnknownMode, Upper,
-    VersionOpts,
+    Batch, Config, InputOptions, Job, MatchMode, Mode, Overlap, SourceSpec, Target, UnknownMode,
+    Upper, VersionOpts,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use mlua::{Lua, LuaOptions, StdLib, Table, Value};
@@ -166,6 +166,10 @@ fn job_from(entry: &str, spec: &Table, src: &str) -> Result<Job> {
     }
     let source = source_from(spec, src)?;
     let mode = mode_from(spec, &source)?;
+    let input = input_from(spec)?;
+    // Сочетания поля чтения, режима ревизии, источника и режима опроса
+    // проверяет модель: пролог Lua не единственная линия защиты.
+    input.validate(&source, &mode)?;
     let batch = batch_from(spec)?;
     let versions = versions_from(spec)?;
     let target = target_from(spec)?;
@@ -173,6 +177,7 @@ fn job_from(entry: &str, spec: &Table, src: &str) -> Result<Job> {
         entry: entry.to_string(),
         source,
         mode,
+        input,
         batch,
         versions,
         target,
@@ -286,6 +291,18 @@ fn mode_from(spec: &Table, source: &SourceSpec) -> Result<Mode> {
         );
     }
     Ok(mode)
+}
+
+/// Параметры входа: поле чтения `by` и режим генерации ревизии.
+/// Умолчания — чтение по `revision` и готовая ревизия поставщика.
+fn input_from(spec: &Table) -> Result<InputOptions> {
+    Ok(InputOptions {
+        by: spec.raw_get::<Option<String>>("by").lua()?,
+        batch_revision: spec
+            .raw_get::<Option<bool>>("batch_revision")
+            .lua()?
+            .unwrap_or(false),
+    })
 }
 
 fn overlap_from(t: &Table) -> Result<Overlap> {
@@ -426,6 +443,9 @@ mod tests {
         );
         // политика версий по умолчанию
         assert_eq!(orders.versions, VersionOpts::default());
+        // умолчания входа: читаем по `revision`, ревизию даёт поставщик
+        assert_eq!(orders.input.by, None);
+        assert!(!orders.input.batch_revision);
 
         let ready = c.job("raw.READY").unwrap();
         match &ready.source {
@@ -525,6 +545,252 @@ mod tests {
                 }
             );
         }
+    }
+
+    // --- поле чтения `by` и режим ревизии ----------------------------------
+
+    #[test]
+    fn поле_чтения_by_разбирается_для_postgres_и_jsonl() {
+        let c = ok(r#"
+            local pg = sync.postgres("shop")
+            return {
+                ["a"] = pg:query[[
+                    SELECT order_id AS id, change_no AS revision, amount FROM orders
+                ]]:incremental{ by = "id", overlap = 10000 },
+                ["b"] = pg:table("orders"):incremental{ by = "id", overlap = sync.hours(1) },
+                ["c"] = pg:table("orders"):incremental{ by = "revision" },
+                ["d"] = pg:table("orders"):incremental{ overlap = 5 },
+                ["e"] = sync.json("f.jsonl"):incremental{ by = "seq" },
+                ["f"] = pg:table("orders"):incremental{
+                    by = "updated_at", overlap = sync.seconds(2), upper = "now" },
+            }
+        "#);
+        let input = |e: &str| c.job(e).unwrap().input.clone();
+
+        assert_eq!(input("a").by.as_deref(), Some("id"));
+        assert!(!input("a").batch_revision);
+        assert_eq!(
+            c.job("a").unwrap().mode,
+            Mode::Incremental {
+                overlap: Overlap::Num(10_000),
+                upper: Upper::Max
+            }
+        );
+
+        assert_eq!(input("b").by.as_deref(), Some("id"));
+        // час перекрытия по числовому курсору — та же временная шкала
+        assert_eq!(
+            c.job("b").unwrap().mode,
+            Mode::Incremental {
+                overlap: Overlap::Nanos(3_600_000_000_000),
+                upper: Upper::Max
+            }
+        );
+
+        // явное умолчание записывается так же, как любое другое поле
+        assert_eq!(input("c").by.as_deref(), Some("revision"));
+        // без `by` поле чтения остаётся умолчанием модели
+        assert_eq!(input("d").by, None);
+        assert_eq!(input("e").by.as_deref(), Some("seq"));
+
+        assert_eq!(input("f").by.as_deref(), Some("updated_at"));
+        assert_eq!(
+            c.job("f").unwrap().mode,
+            Mode::Incremental {
+                overlap: Overlap::Nanos(2_000_000_000),
+                upper: Upper::Now
+            }
+        );
+    }
+
+    #[test]
+    fn режим_ревизии_batch_в_полном_и_инкрементальном_чтении() {
+        let c = ok(r#"
+            local pg = sync.postgres("shop")
+            return {
+                ["a"] = pg:query[[ SELECT product_id AS id, price FROM prices ]]
+                    :full{ revision = "batch" }
+                    :batch{ read = 1000, write = 100000 },
+                ["b"] = pg:table("orders")
+                    :incremental{ by = "id", overlap = sync.hours(1), revision = "batch" },
+                ["c"] = sync.json("f.jsonl"):full{ revision = "batch" },
+                ["d"] = sync.json("f.jsonl"):full(),
+                ["e"] = pg:table("orders"):incremental{ by = "id" },
+            }
+        "#);
+        let input = |e: &str| c.job(e).unwrap().input.clone();
+
+        assert!(input("a").batch_revision);
+        // при полном чтении курсора нет
+        assert_eq!(input("a").by, None);
+        assert_eq!(c.job("a").unwrap().mode, Mode::Full);
+        assert_eq!(
+            c.job("a").unwrap().batch,
+            Batch {
+                read: 1000,
+                write: 100_000,
+                bytes: None
+            }
+        );
+
+        assert!(input("b").batch_revision);
+        assert_eq!(input("b").by.as_deref(), Some("id"));
+        assert_eq!(
+            c.job("b").unwrap().mode,
+            Mode::Incremental {
+                overlap: Overlap::Nanos(3_600_000_000_000),
+                upper: Upper::Max
+            }
+        );
+
+        assert!(input("c").batch_revision);
+        // режим генерации включается только явно
+        assert!(!input("d").batch_revision);
+        assert!(!input("e").batch_revision);
+    }
+
+    #[test]
+    fn режим_ревизии_проверяется() {
+        // единственное допустимое значение
+        for src in [
+            r#"return { a = sync.json("f.jsonl"):full{ revision = "generated" } }"#,
+            r#"return { a = sync.json("f.jsonl"):full{ revision = "updated_at" } }"#,
+            r#"return { a = sync.json("f.jsonl"):full{ revision = true } }"#,
+            r#"return { a = sync.json("f.jsonl"):full{ revision = 1 } }"#,
+            r#"return { a = sync.postgres("s"):table("t")
+                 :incremental{ by = "id", revision = "auto" } }"#,
+        ] {
+            err_has(src, r#"допустимо только "batch""#);
+        }
+
+        // инкремент с генерацией требует явного поля чтения из входных данных
+        err_has(
+            r#"return { a = sync.json("f.jsonl"):incremental{ revision = "batch" } }"#,
+            "требует явный by",
+        );
+        err_has(
+            r#"return { a = sync.postgres("s"):table("t")
+                 :incremental{ overlap = 10, revision = "batch" } }"#,
+            "требует явный by",
+        );
+        // колонки revision в таком источнике нет, читать по ней нельзя
+        err_has(
+            r#"return { a = sync.postgres("s"):table("t")
+                 :incremental{ by = "revision", revision = "batch" } }"#,
+            r#"by = "revision" несовместим"#,
+        );
+    }
+
+    #[test]
+    fn новые_параметры_только_у_postgres_и_jsonl() {
+        // Kafka: диапазон задают смещения партиций
+        err_has(
+            r#"return { a = sync.kafka("ev"):topic("t"):incremental{ by = "id" } }"#,
+            "by поддержан только для PostgreSQL и JSON Lines",
+        );
+        err_has(
+            r#"return { a = sync.kafka("ev"):topic("t")
+                 :incremental{ by = "id", revision = "batch" } }"#,
+            "поддержан только для PostgreSQL и JSON Lines",
+        );
+        // MongoDB
+        err_has(
+            r#"return { a = sync.mongo("m"):collection("db", "c"):incremental{ by = "_id" } }"#,
+            "by поддержан только для PostgreSQL и JSON Lines",
+        );
+        err_has(
+            r#"return { a = sync.mongo("m"):collection("db", "c"):full{ revision = "batch" } }"#,
+            r#"revision = "batch" поддержан только для PostgreSQL и JSON Lines"#,
+        );
+        // свой API
+        err_has(
+            r#"return { a = sync.connector("api", function() end):full{ revision = "batch" } }"#,
+            "поддержан только для PostgreSQL и JSON Lines",
+        );
+        // а у разрешённых источников те же параметры принимаются
+        let c = ok(r#"
+            return {
+                a = sync.mongo("m"):collection("db", "c"):incremental{ overlap = 2 },
+                b = sync.kafka("ev"):topic("t"):incremental{ overlap = 2 },
+            }
+        "#);
+        assert_eq!(c.job("a").unwrap().input.by, None);
+        assert!(!c.job("b").unwrap().input.batch_revision);
+    }
+
+    #[test]
+    fn имя_поля_чтения_проверяется() {
+        err_has(
+            r#"return { a = sync.json("f.jsonl"):incremental{ by = "" } }"#,
+            "пустое имя",
+        );
+        err_has(
+            r#"return { a = sync.json("f.jsonl"):incremental{ by = "  " } }"#,
+            "пустое имя",
+        );
+        err_has(
+            r#"return { a = sync.json("f.jsonl"):incremental{ by = 7 } }"#,
+            "by = number",
+        );
+        err_has(
+            r#"return { a = sync.json("f.jsonl"):incremental{ by = { "id" } } }"#,
+            "by = table",
+        );
+    }
+
+    #[test]
+    fn час_перекрытия_целый_и_без_переполнения() {
+        let c = ok(r#"
+            local pg = sync.postgres("shop")
+            return {
+                a = pg:table("t"):incremental{ by = "id", overlap = sync.hours(1) },
+                b = pg:table("t"):incremental{ by = "id", overlap = sync.hours(24) },
+                c = pg:table("t"):incremental{ by = "id", overlap = sync.hours(0) },
+            }
+        "#);
+        let mode = |e: &str| c.job(e).unwrap().mode;
+        assert_eq!(
+            mode("a"),
+            Mode::Incremental {
+                overlap: Overlap::Nanos(3_600_000_000_000),
+                upper: Upper::Max
+            }
+        );
+        assert_eq!(
+            mode("b"),
+            Mode::Incremental {
+                overlap: Overlap::Nanos(24 * 3_600_000_000_000),
+                upper: Upper::Max
+            }
+        );
+        // ноль в часах — тот же включительный ноль любой шкалы
+        assert_eq!(
+            mode("c"),
+            Mode::Incremental {
+                overlap: Overlap::Zero,
+                upper: Upper::Max
+            }
+        );
+
+        // Переполнение умножения не даёт тихо отрицательного перекрытия.
+        err_has(
+            r#"return { a = sync.json("f.jsonl"):incremental{ overlap = sync.hours(1e18) } }"#,
+            "sync.hours",
+        );
+        err_has(
+            r#"return { a = sync.json("f.jsonl"):incremental{
+                 overlap = sync.hours(math.maxinteger) } }"#,
+            "слишком велико",
+        );
+        err_has(
+            r#"return { a = sync.json("f.jsonl"):incremental{ overlap = sync.hours(-1) } }"#,
+            "sync.hours",
+        );
+        err_has(
+            r#"return { a = sync.json("f.jsonl"):incremental{ overlap = sync.hours(1.5) } }"#,
+            "sync.hours",
+        );
+        err_has(r#"return { a = sync.hours("1") }"#, "sync.hours");
     }
 
     #[test]
@@ -765,8 +1031,8 @@ mod tests {
     #[test]
     fn неизвестные_ключи_не_игнорируются() {
         err_has(
-            r#"return { a = sync.json("f.jsonl"):incremental{ overlap = 1, by = "ts" } }"#,
-            "неизвестный параметр by",
+            r#"return { a = sync.json("f.jsonl"):incremental{ overlap = 1, cursor = "ts" } }"#,
+            "неизвестный параметр cursor",
         );
         err_has(
             r#"return { a = sync.json("f.jsonl"):full():batch{ read = 1, page = 2 } }"#,
@@ -776,14 +1042,15 @@ mod tests {
             r#"return { a = sync.json("f.jsonl"):full():versions{ mach = "latest" } }"#,
             "неизвестный параметр mach",
         );
-        // ключ и поле ревизии больше не настраиваются
+        // ключ по-прежнему не настраивается
         err_has(
             r#"return { a = sync.json("f.jsonl"):incremental{ key = "order_id" } }"#,
             "неизвестный параметр key",
         );
+        // имя поля ревизии задаёт сам запрос: `revision` выбирает только режим
         err_has(
             r#"return { a = sync.json("f.jsonl"):incremental{ revision = "updated_at" } }"#,
-            "неизвестный параметр revision",
+            r#"допустимо только "batch""#,
         );
         err_has(
             r#"return { a = sync.json("f.jsonl"):full():key("id") }"#,
@@ -831,9 +1098,20 @@ mod tests {
 
     #[test]
     fn перекрытие_только_для_инкремента() {
+        // У :full появился единственный параметр `revision`; курсор и перекрытие
+        // по-прежнему относятся только к :incremental.
         err_has(
             r#"return { a = sync.json("f.jsonl"):full{ overlap = 2 } }"#,
-            "full: параметров нет",
+            "full: неизвестный параметр overlap",
+        );
+        err_has(
+            r#"return { a = sync.json("f.jsonl"):full{ upper = "now" } }"#,
+            "full: неизвестный параметр upper",
+        );
+        // `by` относится к чтению, у полного чтения курсора нет
+        err_has(
+            r#"return { a = sync.json("f.jsonl"):full{ by = "id" } }"#,
+            "full: неизвестный параметр by",
         );
     }
 

@@ -11,6 +11,9 @@ pub mod engine;
 pub mod local;
 pub mod model;
 pub mod physical;
+/// Публикация готового черновика батча через TypeQL Server.
+#[cfg(feature = "http")]
+pub mod publish;
 pub mod routing;
 pub mod source;
 

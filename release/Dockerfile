@@ -1,7 +1,7 @@
 # Минимальный образ из уже собранного бинаря. Rust внутри не собирается.
 #
 #   bash release/make-release.sh
-#   docker build -f release/Dockerfile -t typeql-sync:0.2.0 release/dist
+#   docker build -f release/Dockerfile -t typeql-sync:0.3.0 release/dist
 #
 # База обязана нести glibc не ниже версии из release/dist/MANIFEST.txt.
 # Шаг RUN ниже проверяет это сразу, а не в пилоте.

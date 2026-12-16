@@ -40,6 +40,7 @@ fn job(path: &Path, mode: Mode) -> Job {
         },
         versions: VersionOpts::default(),
         target: Default::default(),
+        input: Default::default(),
     }
 }
 

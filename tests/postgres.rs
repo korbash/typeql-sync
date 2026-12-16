@@ -211,6 +211,7 @@ fn job(spec: SourceSpec, mode: Mode, read: usize) -> Job {
         entry: "raw.TEST".into(),
         source: spec,
         mode,
+        input: InputOptions::default(),
         batch: Batch {
             read,
             write: 1000,
@@ -903,6 +904,240 @@ fn scenario_utc(c: &mut Client) -> Result<()> {
     Ok(())
 }
 
+/// Независимый курсор не меняет исходную ревизию и перечитывает границу.
+fn scenario_by(c: &mut Client) -> Result<()> {
+    c.batch_execute(
+        "CREATE TABLE by_id (id bigint NOT NULL, revision bigint NOT NULL, c bigint NOT NULL);
+        INSERT INTO by_id VALUES (100,7,10),(101,7,10),(102,7,10),(103,7,10),(104,7,10);",
+    )?;
+    let mut j = job(pg_table("by_id"), inc(Overlap::Zero), 2);
+    j.input.by = Some("id".into());
+    let (p, _, s) = poll(&j, None)?;
+    assert_eq!(rev(&p.upper), "104");
+    assert_eq!(
+        s.pairs(),
+        vec![(100, 7), (101, 7), (102, 7), (103, 7), (104, 7)]
+    );
+    c.batch_execute("CREATE INDEX by_id_idx ON by_id(id)")?;
+    j.input.by = Some("c".into());
+    let mut src = source::open(&j)?;
+    let first = src.plan(None)?;
+    let mut initial = Collect::new();
+    let bounds = src.read(&first, &mut initial)?;
+    assert!(bounds.complete);
+    assert_eq!(initial.sizes(), vec![2, 2, 1]);
+    let previous = Position {
+        b: bounds.b,
+        h: bounds.h,
+        cursor: src.cursor_state(),
+        snapshot_done: true,
+        ..Default::default()
+    };
+    drop(src);
+    c.batch_execute("INSERT INTO by_id VALUES (99,7,10)")?;
+    let (p, _, s) = poll(&j, Some(&previous))?;
+    assert_eq!(rev(&p.upper), "10");
+    assert_eq!(s.sizes(), vec![2, 2, 2]);
+    assert_eq!(
+        s.pairs(),
+        vec![(99, 7), (100, 7), (101, 7), (102, 7), (103, 7), (104, 7)]
+    );
+    j.mode = inc(Overlap::Num(2));
+    assert_eq!(rev(&poll(&j, None)?.0.fresh), "8");
+    j.mode = inc(Overlap::Rows(3));
+    assert_eq!(rev(&poll(&j, None)?.0.fresh), "10");
+    Ok(())
+}
+
+/// Планы запросов коннектора выводятся для оценки стоимости, без ожидания
+/// конкретного выбора планировщика на конкретной версии PostgreSQL.
+fn scenario_explain(c: &mut Client) -> Result<()> {
+    c.batch_execute(
+        "CREATE TABLE explain_rows (id bigint NOT NULL, revision bigint NOT NULL, payload text);
+        INSERT INTO explain_rows SELECT g, 7, 'x' FROM generate_series(1,100000) g;
+        CREATE INDEX explain_rows_id ON explain_rows(id); ANALYZE explain_rows",
+    )?;
+    for (name, sql) in [
+        ("max", "SELECT max(__s.\"id\") FROM explain_rows AS __s"),
+        (
+            "rows",
+            "SELECT __s.\"id\" FROM explain_rows AS __s WHERE __s.\"id\" <= CAST('100000' AS bigint) ORDER BY __s.\"id\" DESC OFFSET 9 LIMIT 1",
+        ),
+        (
+            "read",
+            "SELECT * FROM explain_rows AS __s WHERE __s.\"id\" >= CAST('99900' AS bigint) AND __s.\"id\" <= CAST('100000' AS bigint) ORDER BY __s.\"id\", __s.\"revision\"",
+        ),
+        (
+            "check_keys",
+            "SELECT (__s.\"id\" IS NULL), (__s.\"revision\" IS NULL) FROM explain_rows AS __s WHERE __s.\"id\" IS NULL OR __s.\"revision\" IS NULL LIMIT 1",
+        ),
+    ] {
+        let rows = c.query(&format!("EXPLAIN (ANALYZE, BUFFERS) {sql}"), &[])?;
+        assert!(!rows.is_empty());
+        eprintln!("EXPLAIN {name}:");
+        for row in rows {
+            eprintln!("{}", row.get::<_, String>(0));
+        }
+    }
+    Ok(())
+}
+
+/// Движок принимает поздний ID из сохранённого окна, а отказ не продвигает B.
+fn scenario_engine_by(c: &mut Client) -> Result<()> {
+    use typeql_sync::{
+        engine,
+        local::{self, Local},
+    };
+    c.batch_execute("CREATE TABLE engine_by (id bigint NOT NULL, revision bigint NOT NULL, amount bigint NOT NULL); INSERT INTO engine_by VALUES (100000,7,1)")?;
+    let contracts: Contracts = serde_json::from_value(
+        serde_json::json!({"entries": {"raw.TEST": {"generation": 0, "branches": [{"version": 1, "schema_version": 1, "table": "V1", "fields": [{"name": "amount", "type": "int"}]}]}}}),
+    )?;
+    let state = tempfile::tempdir()?;
+    let mut j = job(
+        pg_table("engine_by"),
+        inc(Overlap::Nanos(3_600_000_000_000)),
+        2,
+    );
+    j.input.by = Some("id".into());
+    let tq = Local::open(state.path(), contracts.clone())?;
+    let first = engine::run(&tq, &j)?;
+    assert!(matches!(first.outcome, Outcome::Accepted(_)));
+    assert!(
+        local::accepted(state.path(), "raw.TEST")?
+            .contains(&Pair::new(Id::Int(100000), Revision::Int(7)))
+    );
+    drop(tq);
+    // Искусственно состариваем только наблюдение в синтетическом состоянии Local.
+    let file = state.path().join("entries/raw.TEST/g0/accepted.json");
+    let mut state_json: serde_json::Value = serde_json::from_slice(&std::fs::read(&file)?)?;
+    state_json["position"]["cursor"]["observations"][0]["at"] =
+        serde_json::json!("2020-01-01T00:00:00Z");
+    std::fs::write(&file, serde_json::to_vec(&state_json)?)?;
+    let before = local::position(state.path(), "raw.TEST")?.unwrap();
+    assert_eq!(before.b, None);
+    c.batch_execute("INSERT INTO engine_by VALUES (99997,7,2)")?;
+    let failing = Local::open(state.path(), contracts.clone())?.with_faults(
+        "raw.TEST",
+        Faults {
+            reject_version: Some(1),
+            ..Default::default()
+        },
+    );
+    let rejected = engine::run(&failing, &j)?;
+    assert!(matches!(rejected.outcome, Outcome::Rejected { .. }));
+    assert_eq!(local::position(state.path(), "raw.TEST")?, Some(before));
+    assert_eq!(local::accepted(state.path(), "raw.TEST")?.len(), 1);
+    drop(failing);
+    let restarted = Local::open(state.path(), contracts)?;
+    let accepted = engine::run(&restarted, &j)?;
+    assert!(matches!(accepted.outcome, Outcome::Accepted(_)));
+    assert!(
+        local::accepted(state.path(), "raw.TEST")?
+            .contains(&Pair::new(Id::Int(99997), Revision::Int(7)))
+    );
+    assert_eq!(
+        local::position(state.path(), "raw.TEST")?.unwrap().b,
+        Some(Revision::Int(100000))
+    );
+    let deliveries_before = local::deliveries(state.path(), "raw.TEST", 0)?.len();
+    let again = engine::run(&restarted, &j)?;
+    assert_eq!(again.stats.read, 1);
+    assert_eq!(again.stats.repeated, 1);
+    assert_eq!(again.stats.new, 0);
+    assert_eq!(
+        local::deliveries(state.path(), "raw.TEST", 0)?.len(),
+        deliveries_before
+    );
+    let rows = local::accepted_rows(state.path(), "raw.TEST", 1)?;
+    assert_eq!(rows.len(), 2);
+    assert!(
+        rows.iter()
+            .any(|r| r.id == Id::Int(100000) && r.revision == Revision::Int(7))
+    );
+    assert!(
+        rows.iter()
+            .any(|r| r.id == Id::Int(99997) && r.revision == Revision::Int(7))
+    );
+    Ok(())
+}
+
+/// Генерируемая ревизия общая для всех строк; данные не должны теряться как повторы.
+fn scenario_batch_cursor(c: &mut Client) -> Result<()> {
+    c.batch_execute(
+        "CREATE TABLE batch_rows (id bigint NOT NULL, c bigint NOT NULL, value text);
+        INSERT INTO batch_rows VALUES (1,10,'a'),(1,11,'b'),(2,12,'c');",
+    )?;
+    let mut j = job(pg_table("batch_rows"), inc(Overlap::Zero), 2);
+    j.input.by = Some("c".into());
+    j.input.batch_revision = true;
+    let (_, _, s) = poll_with(&j, None, Collect::knowing(&[(1, 1)]))?;
+    assert_eq!(s.pairs(), vec![(1, 1), (1, 1), (2, 1)]);
+    assert_eq!(s.rows()[0].fields["value"], "a");
+    assert_eq!(s.rows()[1].fields["value"], "b");
+    j.mode = Mode::Full;
+    j.input.by = None;
+    let (p, _, s) = poll(&j, None)?;
+    assert_eq!(rev(&p.upper), "-");
+    assert_eq!(s.rows().len(), 3);
+    assert!(s.rows().iter().all(|r| r.revision == Revision::Int(1)));
+    Ok(())
+}
+
+fn scenario_by_errors(c: &mut Client) -> Result<()> {
+    c.batch_execute(
+        "CREATE TABLE by_errors (id bigint, revision bigint, \"Odd Name\" bigint);
+        INSERT INTO by_errors VALUES (1,7,10)",
+    )?;
+    let mut j = job(pg_table("by_errors"), inc(Overlap::Zero), 2);
+    j.input.by = Some("Odd Name".into());
+    assert_eq!(rev(&poll(&j, None)?.0.upper), "10");
+    j.input.by = Some("missing".into());
+    assert!(poll(&j, None).is_err());
+    j.source = pg_query("SELECT id, revision, revision AS c, revision AS c FROM by_errors");
+    j.input.by = Some("c".into());
+    assert!(poll(&j, None).is_err());
+    j.source = pg_query("SELECT id, revision, NULL::bigint AS c FROM by_errors");
+    assert!(poll(&j, None).is_err());
+    j.source = pg_query("SELECT id, revision, 'bad'::text AS c FROM by_errors");
+    assert!(poll(&j, None).is_err());
+    j.source =
+        pg_query("SELECT id, revision, '2026-01-01 00:00:00'::timestamp AS c FROM by_errors");
+    let (plan, _, rows) = poll(&j, None)?;
+    assert!(matches!(plan.upper, Some(Revision::Time(_))));
+    assert_eq!(rows.pairs(), vec![(1, 7)]);
+    // Несовместимость единиц проверяется даже при H = NULL и пустом снимке.
+    let mut empty = job(
+        pg_query(
+            "SELECT id, revision, '2026-01-01 00:00:00'::timestamp AS c FROM by_errors WHERE FALSE",
+        ),
+        inc(Overlap::Num(1)),
+        2,
+    );
+    empty.input.by = Some("c".into());
+    assert!(
+        poll(&empty, None).is_err(),
+        "числовое перекрытие временного C должно отклоняться до пустого snapshot"
+    );
+    empty.mode = inc(Overlap::Zero);
+    let (plan, bounds, rows) = poll(&empty, None)?;
+    assert_eq!(plan.upper, None);
+    assert!(bounds.complete && rows.rows().is_empty());
+    let mut old = num(10, 10);
+    old.cursor.kind = Some("int8".into());
+    assert!(
+        poll(&j, Some(&old)).is_err(),
+        "смена типа курсора отклоняется"
+    );
+    j.source = pg_table("by_errors");
+    j.input.by = Some("id".into());
+    j.input.batch_revision = true;
+    assert!(
+        poll(&j, None).is_err(),
+        "готовая revision несовместима с batch"
+    );
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Точка входа
 // ---------------------------------------------------------------------------
@@ -920,6 +1155,11 @@ fn postgres_connector() -> Result<()> {
     let mut c = cluster.client()?;
     type Scenario = (&'static str, fn(&mut Client) -> Result<()>);
     let scenarios: Vec<Scenario> = vec![
+        ("курсор отдельно от ревизии", scenario_by),
+        ("планы SQL", scenario_explain),
+        ("PostgreSQL через движок и Local", scenario_engine_by),
+        ("batch и курсор", scenario_batch_cursor),
+        ("ошибки курсора", scenario_by_errors),
         ("полное чтение", scenario_full),
         ("границы опроса", scenario_bounds),
         ("поздние события и группы", scenario_late_and_groups),

@@ -27,6 +27,7 @@ fn usage() -> String {
   typeql-sync <config.lua> <вход> [--state <каталог>]
   typeql-sync <config.lua> --all  [--state <каталог>]
   typeql-sync <config.lua> <вход|--all> --accepted [--state <каталог>]
+  typeql-sync publish --port <порт> --manifest <файл.json> [--timeout <сек>] [--check-replay]
 
   <config.lua>  описание заданий; контракты ветвей берутся из <config>.contracts.json
   <вход>        адрес входа из конфигурации, например raw.ORDERS
@@ -36,10 +37,111 @@ fn usage() -> String {
                 поколении его контракта (entry, generation, attempt_id,
                 batch_id, rows, blocks). Источник не опрашивается, состояние
                 не меняется, данные и секреты не выводятся
+  publish       публикация одного готового манифеста на TypeQL Server;
+                состояние и планировщик не затрагиваются, см. publish --help
   -h, --help    эта справка
 
 коды возврата: 0 — все входы приняты, 1 — отказ или ошибка входа, 2 — ошибка запуска"
     )
+}
+
+#[cfg(feature = "http")]
+fn publish_usage() -> String {
+    "typeql-sync publish — публикация одного готового черновика батча
+
+использование:
+  typeql-sync publish --port <порт> --manifest <файл.json>
+                      [--timeout <секунды>] [--check-replay] [--respond-async] [--progress]
+
+  --port           порт TypeQL Server на 127.0.0.1
+  --manifest       готовый неизменяемый манифест поставки
+  --timeout        срок в секундах, 1..600 (по умолчанию 600): в синхронном режиме
+                   на каждый запрос, в асинхронном — общий на готовность, опрос и повтор
+  --check-replay   после сверенного успеха повторить тот же запрос и сверить квитанцию
+  --respond-async  разрешить серверу ответить 202 и дочитать исход опросом операции;
+                   по умолчанию ответ синхронный
+  --progress       ход работы в stderr: строка accepted=202 после принятой операции
+                   и итоговые счётчики запросов; stdout не меняется
+
+  токен загрузчика берётся из окружения TYPEQL_SYNC_LOADER_TOKEN
+
+коды возврата: 0 — опубликовано, квитанция сервера в stdout одной строкой JSON;
+1 — отказ, неизвестный исход или ошибка аргументов"
+        .to_string()
+}
+
+/// Отдельная команда. Локальное состояние и планировщик не затрагиваются.
+#[cfg(feature = "http")]
+fn publish_main(argv: Vec<String>) -> Result<()> {
+    use typeql_sync::publish;
+
+    let mut port: Option<u16> = None;
+    let mut manifest: Option<PathBuf> = None;
+    let mut timeout = publish::DEFAULT_TIMEOUT;
+    let mut check_replay = false;
+    let mut respond_async = false;
+    let mut progress = false;
+    let mut it = argv.into_iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--check-replay" => check_replay = true,
+            "--respond-async" => respond_async = true,
+            "--progress" => progress = true,
+            "--port" => {
+                let value = it
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--port без значения"))?;
+                port = Some(
+                    value
+                        .parse::<u16>()
+                        .ok()
+                        .filter(|p| *p >= 1)
+                        .ok_or_else(|| anyhow::anyhow!("--port: недопустимый номер порта"))?,
+                );
+            }
+            "--manifest" => {
+                manifest = Some(PathBuf::from(
+                    it.next()
+                        .ok_or_else(|| anyhow::anyhow!("--manifest без значения"))?,
+                ))
+            }
+            "--timeout" => {
+                let value = it
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--timeout без значения"))?;
+                timeout = value
+                    .parse::<u64>()
+                    .map_err(|_| anyhow::anyhow!("--timeout: ожидается целое число секунд"))?;
+            }
+            "-h" | "--help" => {
+                println!("{}", publish_usage());
+                std::process::exit(0);
+            }
+            _ => bail!(
+                "некорректные аргументы команды publish\n{}",
+                publish_usage()
+            ),
+        }
+    }
+    let port = port.ok_or_else(|| anyhow::anyhow!("не задан --port\n{}", publish_usage()))?;
+    let manifest =
+        manifest.ok_or_else(|| anyhow::anyhow!("не задан --manifest\n{}", publish_usage()))?;
+    let options = publish::Options {
+        port,
+        manifest: &manifest,
+        timeout: publish::check_timeout(timeout)?,
+        check_replay,
+        respond_async,
+    };
+    let receipt = publish::publish_with_progress(&options, progress)?;
+    // Только квитанция сервера: пригодна для автоматической обработки.
+    println!("{}", serde_json::to_string(&receipt)?);
+    Ok(())
+}
+
+#[cfg(not(feature = "http"))]
+fn publish_main(_argv: Vec<String>) -> Result<()> {
+    bail!("команда publish недоступна: сборка без возможности http");
 }
 
 fn parse_args() -> Result<Args> {
@@ -98,6 +200,16 @@ fn report_accepted(state: &Path, contracts: &Contracts, jobs: &[Job]) -> Result<
 }
 
 fn main() {
+    // Публикация — самостоятельная команда: ни конфигурации, ни состояния.
+    let mut argv = std::env::args().skip(1).peekable();
+    if argv.peek().map(String::as_str) == Some("publish") {
+        let rest: Vec<String> = argv.skip(1).collect();
+        if let Err(e) = publish_main(rest) {
+            eprintln!("ошибка публикации: {e:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if let Err(e) = real_main() {
         eprintln!("ошибка: {e:#}");
         std::process::exit(2);

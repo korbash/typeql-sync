@@ -5,28 +5,37 @@
 //! `plan` и `read` работают по одному и тому же списку записей. Так граница H,
 //! граница `rows(N)` и само чтение не могут разъехаться из-за правки файла.
 
-use super::{Bounds, Flow, PageSink, Plan, RowsWindow, Source, revision_plan};
+use super::{Bounds, Flow, PageSink, Plan, RowsWindow, Source, observed_plan, revision_plan};
 use crate::model::*;
 use anyhow::{Context, Result, anyhow, bail};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 pub struct JsonSource {
     path: PathBuf,
     mode: Mode,
     read: usize,
     /// Замороженный срез опроса. Заполняется один раз, до вычисления границ.
-    frozen: Option<Vec<Record>>,
+    frozen: Option<Vec<(Record, Option<Revision>)>>,
+    by: String,
+    batch_revision: bool,
+    revision: Option<i64>,
+    cursor: CursorState,
 }
 
 impl JsonSource {
     pub fn new(path: PathBuf, job: &Job) -> Result<JsonSource> {
+        job.input.validate(&job.source, &job.mode)?;
         Ok(JsonSource {
             path,
             mode: job.mode,
             read: job.batch.read.max(1),
             frozen: None,
+            by: job.input.by().to_owned(),
+            batch_revision: job.input.batch_revision,
+            revision: None,
+            cursor: CursorState::default(),
         })
     }
 
@@ -44,33 +53,47 @@ impl JsonSource {
             if line.trim().is_empty() {
                 continue;
             }
-            rows.push(parse(&self.path, no, &line)?);
+            let rec = Record::from_cursor_bytes(line.as_bytes(), &self.by, self.revision)
+                .with_context(|| format!("{}:{no}", self.path.display()))?;
+            let cursor = if matches!(self.mode, Mode::Full) && self.batch_revision {
+                None
+            } else {
+                Some(match self.by.as_str() {
+                    "revision" => rec.revision.clone(),
+                    "id" => Revision::parse(&rec.id.to_value())?,
+                    field => Revision::parse(
+                        rec.fields
+                            .get(field)
+                            .ok_or_else(|| anyhow!("нет поля курсора `{field}`"))?,
+                    )?,
+                })
+            };
+            rows.push((rec, cursor));
         }
         self.frozen = Some(rows);
         Ok(())
     }
 
-    fn rows(&self) -> &[Record] {
+    fn rows(&self) -> &[(Record, Option<Revision>)] {
         self.frozen.as_deref().unwrap_or(&[])
     }
 }
 
-fn parse(path: &Path, no: usize, line: &str) -> Result<Record> {
-    // Общий разбор из байтов: повтор `id`/`revision` и мусор в хвосте строки
-    // отклоняются сразу, повтор остальных полей всплывёт на новой паре.
-    Record::from_bytes(line.as_bytes()).with_context(|| format!("{}:{no}", path.display()))
-}
-
-/// B для `rows(N)` по замороженному срезу: ревизия N-й строки с конца среди `revision ≤ H`.
-fn rows_bound(rows: &[Record], h: Option<&Revision>, n: u64) -> Result<Option<Revision>> {
+/// B для `rows(N)` по замороженному срезу: курсор N-й строки с конца среди `курсор ≤ H`.
+fn rows_bound(
+    rows: &[(Record, Option<Revision>)],
+    h: Option<&Revision>,
+    n: u64,
+) -> Result<Option<Revision>> {
     let mut revs: Vec<Revision> = Vec::new();
-    for rec in rows {
+    for (_, cursor) in rows {
+        let rec = cursor.as_ref().expect("cursor");
         if let Some(hh) = h
-            && rec.revision.cmp_checked(hh)? == std::cmp::Ordering::Greater
+            && rec.cmp_checked(hh)? == std::cmp::Ordering::Greater
         {
             continue;
         }
-        revs.push(rec.revision.clone());
+        revs.push(rec.clone());
     }
     // Шкала уже сверена через cmp_checked выше: сортируем по ней же.
     let mut err = None;
@@ -96,32 +119,83 @@ impl Source for JsonSource {
         format!("json {}", self.path.display())
     }
 
+    fn window_scope(&self) -> WindowScope {
+        if self.by == "revision" && !self.batch_revision && !matches!(self.mode, Mode::Full) {
+            WindowScope::FromB
+        } else {
+            WindowScope::All
+        }
+    }
+
     fn plan(&mut self, prev: Option<&Position>) -> Result<Plan> {
         let mode = self.mode;
-        if let Mode::Incremental {
-            upper: Upper::Now, ..
-        } = mode
-        {
-            bail!(
-                "источник {}: upper = \"now\" неприменим к JSONL — у файла нет часов источника, \
-                 используйте upper = \"max\"",
-                self.path.display()
-            );
+        self.frozen = None;
+        self.revision = None;
+        self.cursor = CursorState::default();
+        if matches!(
+            mode,
+            Mode::Incremental {
+                upper: Upper::Now,
+                ..
+            }
+        ) {
+            bail!("источник JSONL не имеет часов источника: upper = now неприменим");
+        }
+        let at = chrono::Utc::now();
+        if self.batch_revision {
+            self.revision = Some(next_batch_revision(prev)?);
         }
         self.freeze()?;
-        let rows = self.rows();
+        if matches!(mode, Mode::Full) && self.batch_revision {
+            return Ok(Plan {
+                kind: if prev.is_none_or(|p| !p.snapshot_done) {
+                    BatchKind::Snapshot
+                } else {
+                    BatchKind::Delta
+                },
+                ..Default::default()
+            });
+        }
         let mut h: Option<Revision> = None;
-        for rec in rows {
-            h = Some(Revision::max_of(h, rec.revision.clone())?);
+        for (_, cursor) in self.rows() {
+            h = Some(Revision::max_of(
+                h,
+                cursor.as_ref().expect("cursor").clone(),
+            )?);
+        }
+        if let Some(ref high) = h {
+            let kind = high.scale().to_owned();
+            if prev
+                .and_then(|p| p.cursor.kind.as_ref())
+                .is_some_and(|k| k != &kind)
+            {
+                bail!("несовместимая смена шкалы курсора");
+            }
+            self.cursor.kind = Some(kind);
+        }
+        if h.is_none() {
+            self.cursor.kind = prev.and_then(|p| p.cursor.kind.clone());
         }
         let bound = match mode {
             Mode::Incremental {
                 overlap: Overlap::Rows(n),
                 ..
-            } => rows_bound(rows, h.as_ref(), n)?,
+            } => rows_bound(self.rows(), h.as_ref(), n)?,
             _ => None,
         };
-        revision_plan(&mode, prev, h, bound)
+        if matches!(mode, Mode::Incremental { overlap: Overlap::Nanos(n), .. } if n > 0)
+            && self.cursor.kind.as_deref() == Some("number")
+        {
+            let (plan, obs) = observed_plan(&mode, prev, h, at)?;
+            self.cursor.observations = obs;
+            Ok(plan)
+        } else {
+            revision_plan(&mode, prev, h, bound)
+        }
+    }
+
+    fn cursor_state(&self) -> CursorState {
+        self.cursor.clone()
     }
 
     fn read(&mut self, plan: &Plan, sink: &mut dyn PageSink) -> Result<Bounds> {
@@ -132,8 +206,10 @@ impl Source for JsonSource {
         // поздняя запись с меньшим id встречается в любом месте окна.
         let mut page: Vec<Record> = Vec::with_capacity(read);
         let mut complete = true;
-        for rec in self.rows() {
-            if !plan.contains(&rec.revision)? {
+        for (rec, cursor) in self.rows() {
+            if let Some(cursor) = cursor
+                && !plan.contains(cursor)?
+            {
                 continue;
             }
             page.push(rec.clone());
@@ -158,5 +234,94 @@ impl Source for JsonSource {
             offsets: Default::default(),
             complete,
         })
+    }
+}
+
+#[cfg(test)]
+mod incremental_tests {
+    use super::*;
+
+    struct Collect(Vec<Record>);
+    impl PageSink for Collect {
+        fn page(&mut self, rows: Vec<Record>) -> Result<Flow> {
+            self.0.extend(rows);
+            Ok(Flow::Continue)
+        }
+    }
+
+    #[test]
+    fn batch_reads_by_payload_and_keeps_late_lower_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.jsonl");
+        std::fs::write(
+            &path,
+            "{\"id\":10,\"seq\":100,\"value\":1}\n{\"id\":2,\"seq\":100,\"value\":2}\n",
+        )
+        .unwrap();
+        let job = Job {
+            entry: "test".into(),
+            source: SourceSpec::Json { path: path.clone() },
+            input: InputOptions {
+                by: Some("seq".into()),
+                batch_revision: true,
+            },
+            mode: Mode::Incremental {
+                overlap: Overlap::Zero,
+                upper: Upper::Max,
+            },
+            batch: Default::default(),
+            versions: Default::default(),
+            target: Default::default(),
+        };
+        let full_job = Job {
+            mode: Mode::Full,
+            input: InputOptions::default(),
+            ..job.clone()
+        };
+        let full_source = JsonSource::new(path.clone(), &full_job).unwrap();
+        assert_eq!(full_source.window_scope(), WindowScope::All);
+        let prev = Position {
+            snapshot_done: true,
+            b: Some(Revision::Int(100)),
+            h: Some(Revision::Int(100)),
+            batch_revision: Some(1),
+            ..Default::default()
+        };
+        let mut source = JsonSource::new(path.clone(), &job).unwrap();
+        let plan = source.plan(Some(&prev)).unwrap();
+        let mut out = Collect(vec![]);
+        source.read(&plan, &mut out).unwrap();
+        assert_eq!(out.0.len(), 2);
+        assert!(
+            out.0
+                .iter()
+                .all(|r| r.revision == Revision::Int(2) && r.fields.contains_key("seq"))
+        );
+        assert_eq!(plan.fresh, Some(Revision::Int(100)));
+        std::fs::write(&path, "{\"id\":3,\"seq\":101,\"value\":3}\n").unwrap();
+        let next = Position {
+            batch_revision: Some(2),
+            b: plan.fresh,
+            h: plan.upper,
+            snapshot_done: true,
+            cursor: source.cursor_state(),
+            ..Default::default()
+        };
+        let plan2 = source.plan(Some(&next)).unwrap();
+        let mut out2 = Collect(vec![]);
+        source.read(&plan2, &mut out2).unwrap();
+        assert_eq!(out2.0.len(), 1);
+        assert_eq!(out2.0[0].revision, Revision::Int(3));
+        assert_eq!(plan2.upper, Some(Revision::Int(101)));
+        for line in [
+            r#"{"id":1,"seq":1,"seq":2}"#,
+            r#"{"id":1,"value":1,"value":2,"seq":1,"seq":2}"#,
+        ] {
+            std::fs::write(&path, line).unwrap();
+            assert!(source.plan(Some(&next)).is_err());
+        }
+        std::fs::write(&path, "").unwrap();
+        source.plan(Some(&next)).unwrap();
+        assert_eq!(source.cursor_state().kind.as_deref(), Some("number"));
     }
 }

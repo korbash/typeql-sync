@@ -1,0 +1,17 @@
+{
+  "entries": {
+    "raw.PRICES": {
+      "generation": 0,
+      "branches": [
+        {
+          "version": 1,
+          "schema_version": 1,
+          "table": "RAW_PRICES_V1",
+          "fields": [
+            { "name": "price", "type": "decimal" }
+          ]
+        }
+      ]
+    }
+  }
+}

@@ -6,7 +6,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 
 /// Обязательные имена колонок входа. Точный регистр, без NULL.
@@ -249,9 +249,11 @@ struct RawObject {
     duplicate: Option<String>,
 }
 
-struct RawObjectVisitor;
+struct RawObjectVisitor<'a> {
+    by: &'a str,
+}
 
-impl<'de> serde::de::Visitor<'de> for RawObjectVisitor {
+impl<'de> serde::de::Visitor<'de> for RawObjectVisitor<'_> {
     type Value = RawObject;
 
     fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -268,7 +270,7 @@ impl<'de> serde::de::Visitor<'de> for RawObjectVisitor {
         while let Some(key) = map.next_key::<String>()? {
             let value = map.next_value::<Value>()?;
             if fields.insert(key.clone(), value).is_some() {
-                if key == F_ID || key == F_REVISION {
+                if key == F_ID || key == F_REVISION || key == self.by {
                     // Ключ состояния обязан быть однозначным: отклоняем сразу.
                     return Err(serde::de::Error::custom(format!(
                         "поле `{key}` встречается больше одного раза"
@@ -299,11 +301,27 @@ impl Record {
     /// `id` и `revision` отклоняются сразу, остальные поля — на новой паре.
     /// Хвост после записи считается ошибкой.
     pub fn from_bytes(bytes: &[u8]) -> Result<Record> {
+        Self::from_cursor_bytes(bytes, F_REVISION, None)
+    }
+
+    pub fn from_batch_bytes(bytes: &[u8], revision: i64) -> Result<Record> {
+        Self::from_cursor_bytes(bytes, F_REVISION, Some(revision))
+    }
+
+    /// Проверить дубли выбранного курсора до отбора или дедупликации записи.
+    pub fn from_cursor_bytes(bytes: &[u8], by: &str, batch: Option<i64>) -> Result<Record> {
         let mut de = serde_json::Deserializer::from_slice(bytes);
-        let raw = serde::de::Deserializer::deserialize_map(&mut de, RawObjectVisitor)
+        let mut raw = serde::de::Deserializer::deserialize_map(&mut de, RawObjectVisitor { by })
             .map_err(|e| anyhow!("запись не разбирается как объект JSON: {e}"))?;
         de.end()
             .map_err(|e| anyhow!("лишние данные после записи: {e}"))?;
+        if let Some(revision) = batch {
+            if raw.fields.contains_key(F_REVISION) {
+                bail!("поле `revision` конфликтует с revision = batch");
+            }
+            raw.fields
+                .insert(F_REVISION.to_string(), Value::from(revision));
+        }
         Record::from_object(raw.fields, raw.duplicate)
     }
 
@@ -470,6 +488,113 @@ impl BranchSchema {
     }
     pub fn field(&self, name: &str) -> Option<&Field> {
         self.fields.iter().find(|f| f.name == name)
+    }
+}
+
+/// Типизированное логическое состояние без параметров физической раскладки.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LogicalState {
+    version: i64,
+    fields: BTreeMap<String, (FieldType, Value)>,
+}
+
+impl LogicalState {
+    pub fn new(schema: &BranchSchema, values: &[Value]) -> Result<Self> {
+        Self::from_stored(schema, schema, values)
+    }
+
+    pub fn from_stored(
+        original: &BranchSchema,
+        current: &BranchSchema,
+        values: &[Value],
+    ) -> Result<Self> {
+        if original.version != current.version || original.fields.len() != values.len() {
+            bail!("несовместимая ветвь или число полей сохранённого состояния");
+        }
+        let mut fields = BTreeMap::new();
+        for (field, value) in original.fields.iter().zip(values) {
+            let matches: Vec<_> = current
+                .fields
+                .iter()
+                .filter(|f| f.name == field.name || f.aliases.contains(&field.name))
+                .collect();
+            if matches.len() > 1 {
+                bail!("неоднозначный alias поля `{}`", field.name);
+            }
+            let target = matches.first().copied().unwrap_or(field);
+            if target.ty != field.ty {
+                bail!("изменился тип поля `{}`", field.name);
+            }
+            if value.is_null() && !field.nullable {
+                bail!("NULL в поле `{}`", field.name);
+            }
+            if !field.ty.accepts(value) {
+                bail!("неверный тип поля `{}`", field.name);
+            }
+            let normalized = normalize_logical(field.ty, value)?;
+            if fields
+                .insert(target.name.clone(), (field.ty, normalized))
+                .is_some()
+            {
+                bail!("неоднозначное отображение поля `{}`", target.name);
+            }
+        }
+        Ok(Self {
+            version: original.version,
+            fields,
+        })
+    }
+}
+
+fn normalize_logical(ty: FieldType, value: &Value) -> Result<Value> {
+    if value.is_null() {
+        return Ok(Value::Null);
+    }
+    match ty {
+        FieldType::Timestamp => Ok(Value::String(
+            rfc3339_exact(value.as_str().ok_or_else(|| anyhow!("неверное время"))?)?
+                .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
+        )),
+        FieldType::Decimal => {
+            let text = match value {
+                Value::String(s) => s.clone(),
+                _ => value.to_string(),
+            };
+            let negative = text.starts_with('-');
+            let text = text.trim_start_matches(['-', '+']);
+            let (mantissa, exp) = text.split_once(['e', 'E']).unwrap_or((text, "0"));
+            let exponent: i128 = exp
+                .parse()
+                .map_err(|_| anyhow!("порядок decimal вне диапазона"))?;
+            let (int, frac) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+            let digits = format!("{int}{frac}");
+            let digits = digits.trim_start_matches('0');
+            if digits.is_empty() {
+                return Ok(Value::String("0".into()));
+            }
+            let trimmed = digits.trim_end_matches('0');
+            let trailing = digits.len() - trimmed.len();
+            let exponent = exponent
+                .checked_sub(frac.len() as i128)
+                .and_then(|e| e.checked_add(trailing as i128))
+                .ok_or_else(|| anyhow!("порядок decimal вне диапазона"))?;
+            Ok(Value::String(format!(
+                "{}{trimmed}e{exponent}",
+                if negative { "-" } else { "" }
+            )))
+        }
+        FieldType::Float => {
+            let n = value
+                .as_f64()
+                .filter(|n| n.is_finite())
+                .ok_or_else(|| anyhow!("неверное число float"))?;
+            Ok(Value::String(if n == 0.0 {
+                "0".into()
+            } else {
+                format!("{:016x}", n.to_bits())
+            }))
+        }
+        _ => Ok(value.clone()),
     }
 }
 
@@ -674,12 +799,59 @@ pub fn conn_value(conn: &str) -> Result<String> {
         .map_err(|_| anyhow!("не задана переменная окружения {key} для подключения `{conn}`"))
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputOptions {
+    #[serde(default)]
+    pub by: Option<String>,
+    #[serde(default)]
+    pub batch_revision: bool,
+}
+
+impl InputOptions {
+    pub fn by(&self) -> &str {
+        self.by.as_deref().unwrap_or(F_REVISION)
+    }
+    pub fn validate(&self, source: &SourceSpec, mode: &Mode) -> Result<()> {
+        let supported = matches!(
+            source,
+            SourceSpec::Json { .. } | SourceSpec::PgTable { .. } | SourceSpec::PgQuery { .. }
+        );
+        if let Some(by) = &self.by {
+            // Те же правила, что у `check_name` в config.lua: пустая строка и
+            // строка целиком из пробельных символов — не имя. NUL дополнительно
+            // отвергаем, он не может быть частью идентификатора.
+            let blank = by
+                .bytes()
+                .all(|b| b.is_ascii_whitespace() || b == 0x0b || b == 0x0c);
+            if blank || by.contains('\0') {
+                bail!("недопустимое имя курсора by");
+            }
+            if !supported || !matches!(mode, Mode::Incremental { .. }) {
+                bail!("by доступен только для incremental PostgreSQL/JSONL");
+            }
+        }
+        if self.batch_revision {
+            if !supported {
+                bail!("revision = batch доступен только для PostgreSQL/JSONL");
+            }
+            if matches!(mode, Mode::Incremental { .. })
+                && (self.by.is_none() || self.by() == F_REVISION)
+            {
+                bail!("revision = batch в incremental требует явный by, отличный от revision");
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Одно независимое задание: вход TypeQL + источник + режим.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Job {
     /// Постоянный адрес входа TypeQL, например `raw.ORDERS`.
     pub entry: String,
     pub source: SourceSpec,
+    #[serde(default)]
+    pub input: InputOptions,
     #[serde(default)]
     pub mode: Mode,
     #[serde(default)]
@@ -745,6 +917,11 @@ impl Job {
                 tuple.push(Value::String(table.clone()));
             }
         }
+        if self.input.by() != F_REVISION || self.input.batch_revision {
+            tuple.push(Value::String("input-options-v1".into()));
+            tuple.push(Value::String(self.input.by().into()));
+            tuple.push(Value::Bool(self.input.batch_revision));
+        }
         Value::Array(tuple).to_string()
     }
 }
@@ -777,9 +954,44 @@ pub enum BatchKind {
     Delta,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CursorState {
+    #[serde(default)]
+    pub by: Option<String>,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub observations: Vec<Observation>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Observation {
+    pub at: DateTime<Utc>,
+    pub high: i64,
+}
+
+pub fn next_batch_revision(prev: Option<&Position>) -> Result<i64> {
+    match prev {
+        None => Ok(1),
+        Some(position) => position
+            .batch_revision
+            .ok_or_else(|| {
+                anyhow!(
+                    "существующая позиция без синтетической ревизии несовместима с revision = batch"
+                )
+            })?
+            .checked_add(1)
+            .ok_or_else(|| anyhow!("переполнение синтетической ревизии")),
+    }
+}
+
 /// Принятая позиция входа. Сохраняется только стороной TypeQL и только при приёме.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Position {
+    #[serde(default)]
+    pub cursor: CursorState,
+    #[serde(default)]
+    pub batch_revision: Option<i64>,
     /// Сохранённое начало повторного чтения (B прошлого принятого опроса).
     #[serde(default)]
     pub b: Option<Revision>,
@@ -862,6 +1074,11 @@ pub struct PartSummary {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WindowScope {
     /// Пары от сохранённой B включительно до прошлой H включительно (дельта).
+    /// Такое сужение допустимо только при обычном курсоре `revision` с готовой
+    /// ревизией поставщика: границы окна и ревизии лежат на одной шкале. При
+    /// `by`, отличном от `revision`, и при генерации ревизии поставки
+    /// ограничение истории по `revision BETWEEN B AND H` ошибочно — нужен
+    /// `All` или проверка пар по ключам.
     FromB,
     /// Все принятые пары по всем ветвям (полное чтение, Kafka, начальный снимок).
     All,
@@ -895,7 +1112,10 @@ pub struct Window {
     /// Принятые пары по всем ветвям, включая Deleted и заменённые ревизии.
     pub pairs: PairSet,
     /// Срез дочитан до конца. `false` означает, что считать отсутствующие пары
-    /// новыми нельзя и вход надо остановить.
+    /// новыми нельзя и вход надо остановить. Полнота набора пар обязательна
+    /// именно для готовой ревизии поставщика: по ним пропускают известные пары
+    /// без разбора нагрузки. В режиме генерации ревизии одних пар недостаточно,
+    /// там решают последние состояния из `Typeql::latest`.
     pub complete: bool,
     pub branches: Vec<BranchSchema>,
     pub pending: Option<PendingAttempt>,
@@ -968,6 +1188,20 @@ pub enum RegisterOutcome {
 pub trait Typeql: Send + Sync {
     fn overlap(&self, req: &OverlapRequest) -> Result<Window>;
     fn prepare(&self, req: &PrepareRequest) -> Result<Prepared>;
+    /// Попытка с заранее закреплённой синтетической ревизией поставки.
+    /// Доступна только у реализации, которая умеет отдавать последние принятые
+    /// состояния через [`Typeql::latest`]: без них режим генерации обязан
+    /// завершиться понятной диагностикой, а не считать строки новыми.
+    fn prepare_batch(&self, _req: &PrepareRequest, _revision: i64) -> Result<Prepared> {
+        bail!("TypeQL не поддерживает синтетическую ревизию")
+    }
+    /// Последние принятые состояния запрошенных ключей на закреплённом срезе
+    /// попытки, включая `Deleted`. Ответ обязан содержать запись для каждого
+    /// переданного ID: `None` означает «ключа в истории нет». Пропуск ключа в
+    /// карте — ошибка реализации, а не отсутствие состояния.
+    fn latest(&self, _attempt_id: &str, _ids: &[Id]) -> Result<HashMap<Id, Option<LogicalState>>> {
+        bail!("TypeQL не поддерживает запрос последних состояний")
+    }
     /// Запись одного физического блока в черновик.
     fn write_part(&self, attempt_id: &str, block: &PartBlock) -> Result<()>;
     /// Публикация манифеста и передача предлагаемых границ.
@@ -1003,6 +1237,9 @@ pub struct Faults {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Stats {
+    /// Число непустых страниц источника.
+    #[serde(default)]
+    pub pages: u64,
     /// Прочитано записей, включая повторы страниц.
     pub read: u64,
     /// Пропущено как известная пара (окно TypeQL или повтор внутри попытки).
@@ -1044,4 +1281,165 @@ pub struct JobReport {
     pub outcome: Outcome,
     /// Поставки не было: новых состояний нет и смещения не изменились.
     pub skipped: bool,
+}
+
+#[cfg(test)]
+mod incremental_model_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn field(name: &str, ty: FieldType) -> Field {
+        Field {
+            name: name.into(),
+            ty,
+            nullable: false,
+            default: None,
+            aliases: vec![],
+        }
+    }
+    fn schema(fields: Vec<Field>) -> BranchSchema {
+        BranchSchema {
+            version: 1,
+            schema_version: 1,
+            table: "old".into(),
+            fields,
+            ignore: vec![],
+            forbid: vec![],
+        }
+    }
+
+    #[test]
+    fn state_ignores_layout_and_normalizes_typed_values() {
+        let old = schema(vec![
+            field("old_price", FieldType::Decimal),
+            field("at", FieldType::Timestamp),
+            field("data", FieldType::Json),
+        ]);
+        let mut price = field("price", FieldType::Decimal);
+        price.aliases.push("old_price".into());
+        let mut current = schema(vec![
+            field("data", FieldType::Json),
+            field("at", FieldType::Timestamp),
+            price,
+        ]);
+        current.schema_version = 2;
+        current.table = "new".into();
+        let a = LogicalState::from_stored(
+            &old,
+            &current,
+            &[
+                json!("150.00"),
+                json!("2026-01-01T01:00:00+01:00"),
+                json!({"b":2,"a":1}),
+            ],
+        )
+        .unwrap();
+        let b = LogicalState::new(
+            &current,
+            &[
+                json!({"a":1,"b":2}),
+                json!("2026-01-01T00:00:00Z"),
+                json!("1.5e2"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(a, b);
+        current.version = 0;
+        assert!(
+            LogicalState::from_stored(
+                &old,
+                &current,
+                &[json!("150"), json!("2026-01-01T00:00:00Z"), json!({})]
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn batch_revision_input_and_old_position() {
+        assert!(Record::from_batch_bytes(br#"{"id":1,"revision":1}"#, 2).is_err());
+        assert_eq!(
+            Record::from_batch_bytes(br#"{"id":1,"x":3}"#, 2)
+                .unwrap()
+                .revision,
+            Revision::Int(2)
+        );
+        let p: Position = serde_json::from_str("{}").unwrap();
+        assert_eq!(p.cursor, CursorState::default());
+        assert!(next_batch_revision(Some(&p)).is_err());
+        assert_eq!(next_batch_revision(None).unwrap(), 1);
+        assert!(
+            next_batch_revision(Some(&Position {
+                batch_revision: Some(i64::MAX),
+                ..p
+            }))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn input_validation() {
+        let source = SourceSpec::Json {
+            path: "test".into(),
+        };
+        let incremental = Mode::default();
+        let mut options = InputOptions {
+            by: Some("field \"name".into()),
+            batch_revision: true,
+        };
+        assert!(options.validate(&source, &incremental).is_ok());
+        options.by = Some("revision".into());
+        assert!(options.validate(&source, &incremental).is_err());
+        options.by = Some("x\0y".into());
+        assert!(options.validate(&source, &incremental).is_err());
+        options.by = None;
+        assert!(options.validate(&source, &Mode::Full).is_ok());
+    }
+    #[test]
+    fn cursor_duplicates_are_rejected_even_after_other_duplicate() {
+        let data = br#"{"id":1,"revision":2,"x":1,"x":2,"cursor":3,"cursor":4}"#;
+        assert!(Record::from_cursor_bytes(data, "cursor", None).is_err());
+        let data = br#"{"id":1,"x":1,"x":2,"cursor":3,"cursor":4}"#;
+        assert!(Record::from_cursor_bytes(data, "cursor", Some(1)).is_err());
+        let data = br#"{"id":1,"x":1,"x":2,"cursor":3}"#;
+        let mut record = Record::from_cursor_bytes(data, "cursor", Some(1)).unwrap();
+        assert!(record.take_labels().is_err());
+    }
+
+    #[test]
+    fn input_names_remain_exact_and_default_binding_is_unchanged() {
+        let source = SourceSpec::Json {
+            path: "test".into(),
+        };
+        let mode = Mode::default();
+        let mut job = Job {
+            entry: "test".into(),
+            source,
+            mode,
+            input: InputOptions::default(),
+            batch: Batch::default(),
+            versions: VersionOpts::default(),
+            target: Target::default(),
+        };
+        let old = job.binding();
+        job.input.by = Some("revision".into());
+        assert!(job.input.validate(&job.source, &job.mode).is_ok());
+        assert_eq!(job.binding(), old);
+        // Строка из одних пробелов — не имя поля, как и в `check_name` Lua.
+        job.input.by = Some(" ".into());
+        assert!(job.input.validate(&job.source, &job.mode).is_err());
+        job.input.by = Some(" \t\r\n".into());
+        assert!(job.input.validate(&job.source, &job.mode).is_err());
+        job.input.by = Some(String::new());
+        assert!(job.input.validate(&job.source, &job.mode).is_err());
+        job.input.by = Some("\0".into());
+        assert!(job.input.validate(&job.source, &job.mode).is_err());
+
+        // Осмысленное имя с пробелами и кавычками остаётся без изменений.
+        let spaced = "order \"id\" no";
+        job.input.by = Some(spaced.into());
+        assert!(job.input.validate(&job.source, &job.mode).is_ok());
+        assert_eq!(job.input.by(), spaced);
+        assert_ne!(job.binding(), old);
+    }
 }

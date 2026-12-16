@@ -146,6 +146,7 @@ fn job(spec: SourceSpec, mode: Mode, read: usize) -> Job {
         },
         versions: VersionOpts::default(),
         target: Default::default(),
+        input: Default::default(),
     }
 }
 

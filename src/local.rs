@@ -39,7 +39,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, anyhow, bail};
 use serde::{Serialize, de::DeserializeOwned};
@@ -47,9 +47,9 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::model::{
-    BatchKind, BranchSchema, Contracts, Faults, FinishRequest, FormatProposal, Id, Outcome,
-    OverlapRequest, Pair, PairSet, PartBlock, PartSummary, PendingAttempt, PhysicalRow, Position,
-    PrepareRequest, Prepared, RegisterOutcome, Revision, Typeql, Window, WindowScope,
+    BatchKind, BranchSchema, Contracts, Faults, FinishRequest, FormatProposal, Id, LogicalState,
+    Outcome, OverlapRequest, Pair, PairSet, PartBlock, PartSummary, PendingAttempt, PhysicalRow,
+    Position, PrepareRequest, Prepared, RegisterOutcome, Revision, Typeql, Window, WindowScope,
 };
 use crate::physical;
 
@@ -306,6 +306,9 @@ struct Attempt {
     /// Предложенная, а после приёма — сохранённая позиция (JSON `Position`).
     #[serde(default)]
     position: Value,
+    /// Ревизия, закреплённая до чтения среза.
+    #[serde(default)]
+    batch_revision: Option<i64>,
     #[serde(default)]
     kind: BatchKind,
     /// Закреплённые форматы ветвей: один формат на ветвь на всю попытку.
@@ -423,6 +426,16 @@ struct Verified {
 // Сервис
 // ---------------------------------------------------------------------------
 
+struct StoredLatest {
+    schema: Arc<BranchSchema>,
+    row: PhysicalRow,
+}
+
+/// Последние принятые состояния закреплённого среза попытки.
+type LatestSnapshot = HashMap<Id, StoredLatest>;
+/// Ячейка кэша одной попытки: срез читается один раз под своей блокировкой.
+type LatestSlot = Arc<Mutex<Option<LatestSnapshot>>>;
+
 pub struct Local {
     root: PathBuf,
     contracts: Contracts,
@@ -430,6 +443,7 @@ pub struct Local {
     faults: HashMap<String, Faults>,
     /// Захваченные блокировки входов. Файл держится открытым, flock снимает ОС.
     locks: Mutex<HashMap<String, File>>,
+    latest_cache: Mutex<HashMap<String, LatestSlot>>,
 }
 
 impl Local {
@@ -442,6 +456,7 @@ impl Local {
             contracts,
             faults: HashMap::new(),
             locks: Mutex::new(HashMap::new()),
+            latest_cache: Mutex::new(HashMap::new()),
         })
     }
 
@@ -695,6 +710,10 @@ impl Local {
         );
         att.delivered = true;
         self.save_attempt(att)?;
+        self.latest_cache
+            .lock()
+            .map_err(|_| anyhow!("кэш среза недоступен"))?
+            .remove(&att.id);
         self.release_owned(att);
         Ok(outcome)
     }
@@ -705,6 +724,10 @@ impl Local {
         att.delivered = true;
         self.save_attempt(att)?;
         let _ = fs::remove_dir_all(self.draft_dir(&att.id));
+        self.latest_cache
+            .lock()
+            .map_err(|_| anyhow!("кэш среза недоступен"))?
+            .remove(&att.id);
         Ok(())
     }
 
@@ -790,6 +813,11 @@ impl Local {
                             row.batch_id,
                             att.batch_id
                         );
+                    }
+                    if let Some(r) = att.batch_revision
+                        && row.revision != Revision::Int(r)
+                    {
+                        reject!("строка {}: ревизия отличается от закреплённой {r}", row.id);
                     }
                     let kind = id_kind(&row.id).to_string();
                     match &out.id_kind {
@@ -894,6 +922,19 @@ impl Local {
         }
 
         let prev = self.position_of(&att.entry, &att.key, att.generation)?;
+        if prev != pos_opt(&att.expected)? {
+            reject!("принятая позиция изменилась во время попытки");
+        }
+        if let Some(r) = att.batch_revision
+            && proposed.batch_revision != Some(r)
+        {
+            reject!("позиция не содержит закреплённую ревизию {r}");
+        }
+        if att.batch_revision.is_none()
+            && proposed.batch_revision != prev.as_ref().and_then(|p| p.batch_revision)
+        {
+            reject!("обычная поставка не может менять синтетическую ревизию");
+        }
         let snapshot_done = prev.as_ref().map(|p| p.snapshot_done).unwrap_or(false);
         if !snapshot_done && att.kind != BatchKind::Snapshot {
             reject!("первая поставка поколения должна быть полным снимком");
@@ -1136,6 +1177,33 @@ impl Local {
         }
 
         let position = pos_from_json(&rec.position)?;
+        if let Some(r) = att.batch_revision
+            && position.batch_revision != Some(r)
+        {
+            bail!(
+                "поставка {}: сохранённая ревизия не совпадает с закреплённой",
+                att.batch_id
+            );
+        }
+        let existing = self.accepted_state(&att.entry, &att.key, att.generation)?;
+        let already_accepted = existing
+            .as_ref()
+            .is_some_and(|s| s.batches.contains(&att.batch_id));
+        if !already_accepted
+            && self.position_of(&att.entry, &att.key, att.generation)? != pos_opt(&att.expected)?
+        {
+            bail!("поставка {}: позиция изменилась до фиксации", att.batch_id);
+        }
+        if already_accepted
+            && existing
+                .as_ref()
+                .is_some_and(|s| s.position != rec.position)
+        {
+            bail!(
+                "поставка {}: зафиксированная позиция не совпадает с записью",
+                att.batch_id
+            );
+        }
         let mut state = self
             .accepted_state(&att.entry, &att.key, att.generation)?
             .unwrap_or(AcceptedState {
@@ -1172,6 +1240,214 @@ impl Local {
     }
 }
 
+impl Local {
+    fn prepare_inner(&self, req: &PrepareRequest, batch_revision: Option<i64>) -> Result<Prepared> {
+        self.lock_entry(&req.entry)?;
+        let generation = self.generation(&req.entry)?;
+        if req.generation != generation {
+            bail!(
+                "вход `{}`: поколение {} не совпадает с объявленным {generation}",
+                req.entry,
+                req.generation
+            );
+        }
+        let k = key(&req.entry);
+
+        // Незавершённая попытка решается до новой поставки. Её же запись задаёт
+        // следующий номер поставки.
+        let mut last: Option<Attempt> = None;
+        if let Some(id) = self.current(&k, generation)? {
+            let mut att = self.load_attempt(&id)?;
+            match att.phase {
+                // Черновик без манифеста: его можно отбросить и перечитать диапазон.
+                Phase::Open => self.abort_draft(&mut att, "черновик отброшен новым prepare")?,
+                Phase::Published => bail!(
+                    "вход `{}`: попытка {} опубликована, исход неизвестен; \
+                     узнайте его через status до новой поставки",
+                    req.entry,
+                    att.id
+                ),
+                _ if !att.delivered => bail!(
+                    "вход `{}`: исход попытки {} ещё не получен; \
+                     спросите status, прежде чем начинать новую поставку",
+                    req.entry,
+                    att.id
+                ),
+                _ => {}
+            }
+            last = Some(att);
+        }
+
+        // Один писатель: ожидаемая позиция обязана совпасть с принятой.
+        let position = self.position_of(&req.entry, &k, generation)?;
+        if position != req.expected {
+            bail!(
+                "вход `{}`: принятая позиция не та, что ожидал писатель \
+                 (ожидалась {:?}, принята {:?})",
+                req.entry,
+                req.expected,
+                position
+            );
+        }
+
+        if let Some(r) = batch_revision {
+            let expected_r = crate::model::next_batch_revision(position.as_ref())?;
+            if r != expected_r {
+                bail!("ожидалась синтетическая ревизия {expected_r}, получена {r}");
+            }
+        }
+
+        // Один формат на ветвь на всю попытку: берём наибольший schema_version.
+        let declared = self.branches(&req.entry)?;
+        let mut versions: Vec<i64> = req.branches.clone();
+        versions.sort_unstable();
+        versions.dedup();
+        let mut formats: Vec<BranchSchema> = Vec::new();
+        for v in &versions {
+            // Действующий формат ветви выбирает сторона TypeQL — здесь это
+            // наибольший объявленный `schema_version`. Прежние раскладки
+            // остаются в истории и в окне, но в новую поставку не идут:
+            // на ветвь в поставке закрепляется ровно один формат.
+            let best = declared
+                .iter()
+                .filter(|b| b.version == *v)
+                .max_by_key(|b| b.schema_version)
+                .ok_or_else(|| anyhow!("вход `{}`: ветвь {v} не объявлена", req.entry))?;
+            formats.push(best.clone());
+        }
+
+        // Номер поставки выводится из последней попытки под блокировкой входа.
+        let batch_id = self.next_batch_id(last.as_ref(), position.as_ref())?;
+        let id = format!(
+            "{k}-g{generation}-b{batch_id}-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        );
+        let root = self.draft_dir(&id);
+        fs::create_dir_all(&root)?;
+
+        let att = Attempt {
+            id: id.clone(),
+            entry: req.entry.clone(),
+            generation,
+            key: k.clone(),
+            batch_id: batch_id.clone(),
+            phase: Phase::Open,
+            delivered: false,
+            reason: None,
+            expected: match &req.expected {
+                Some(p) => pos_to_json(p)?,
+                None => Value::Null,
+            },
+            position: Value::Null,
+            batch_revision,
+            kind: BatchKind::default(),
+            formats: formats.clone(),
+            manifest: Vec::new(),
+            blocks: BTreeMap::new(),
+            checks_left: 0,
+        };
+        self.save_attempt(&att)?;
+        store(
+            &self.current_path(&k, generation),
+            &Current {
+                attempt_id: id.clone(),
+            },
+        )?;
+
+        Ok(Prepared {
+            attempt_id: id,
+            batch_id,
+            root,
+            formats,
+        })
+    }
+
+    fn latest_snapshot(&self, att: &Attempt) -> Result<HashMap<Id, StoredLatest>> {
+        let mut states: HashMap<Id, StoredLatest> = HashMap::new();
+        let Some(st) = self.accepted_state(&att.entry, &att.key, att.generation)? else {
+            return Ok(states);
+        };
+        let position = pos_from_json(&st.position)?;
+        if st.batches.len() as u64 != position.batches
+            || st.batches.is_empty()
+            || st.batches.iter().collect::<HashSet<_>>().len() != st.batches.len()
+            || Some(position.clone()) != pos_opt(&att.expected)?
+        {
+            bail!("состав принятой истории не совпадает с позицией");
+        }
+        for (index, batch) in st.batches.iter().enumerate() {
+            let rec = self
+                .batch_record(&att.key, att.generation, batch)?
+                .ok_or_else(|| anyhow!("принятая поставка {batch} потеряна"))?;
+            if rec.entry != att.entry || rec.generation != att.generation || rec.batch_id != *batch
+            {
+                bail!("принятая поставка принадлежит другому входу");
+            }
+            let rec_position = pos_from_json(&rec.position)?;
+            if rec_position.batches != index as u64 + 1
+                || (index + 1 == st.batches.len() && rec_position != position)
+            {
+                bail!("принятая поставка {batch}: позиция не совпадает с составом истории");
+            }
+            let origin = self.load_attempt(&rec.attempt_id)?;
+            if origin.entry != rec.entry
+                || origin.generation != rec.generation
+                || origin.batch_id != rec.batch_id
+                || origin.manifest != rec.parts
+                || origin.kind != rec.kind
+                || origin.position != rec.position
+            {
+                bail!("принятая поставка {batch}: манифест не совпадает с исходной попыткой");
+            }
+            let dir = self
+                .batch_dir(&att.key, att.generation, batch)
+                .join(&rec.blocks_dir);
+            let verified = self
+                .verify(&origin, &dir)?
+                .map_err(|e| anyhow!("принятая поставка {batch}: {e}"))?;
+            let recorded = rec
+                .pairs
+                .iter()
+                .map(pair_from_json)
+                .collect::<Result<HashSet<_>>>()?;
+            let found: HashSet<_> = verified.pairs.iter().cloned().collect();
+            if verified.pairs.len() != rec.pairs.len() || recorded != found {
+                bail!("принятая поставка {batch}: пары не совпадают с записью");
+            }
+            for part in &rec.parts {
+                let original = origin
+                    .formats
+                    .iter()
+                    .find(|f| f.version == part.version && f.schema_version == part.schema_version)
+                    .ok_or_else(|| anyhow!("исходный формат ветви {} потерян", part.version))?;
+                let original = Arc::new(original.clone());
+                for seq in 0..part.blocks {
+                    let path = dir.join(block_file(part.version, part.schema_version, seq));
+                    for row in read_block(&path)?.rows {
+                        let replace = match states.get(&row.id) {
+                            Some(old) => {
+                                row.revision.cmp_checked(&old.row.revision)?
+                                    == std::cmp::Ordering::Greater
+                            }
+                            None => true,
+                        };
+                        if replace {
+                            states.insert(
+                                row.id.clone(),
+                                StoredLatest {
+                                    schema: Arc::clone(&original),
+                                    row,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        Ok(states)
+    }
+}
+
 impl Typeql for Local {
     fn overlap(&self, req: &OverlapRequest) -> Result<Window> {
         // Взаимное исключение по входу берётся здесь и держится до исхода.
@@ -1195,6 +1471,11 @@ impl Typeql for Local {
         // В окно входят только принятые пары: от сохранённой B до прошлой H.
         let pairs: PairSet = match (req.scope, &position) {
             (WindowScope::All, _) | (WindowScope::FromB, None) => history.pairs,
+            (WindowScope::FromB, Some(p))
+                if p.cursor.by.is_some() || p.batch_revision.is_some() =>
+            {
+                history.pairs
+            }
             (WindowScope::FromB, Some(p)) => {
                 let mut out = PairSet::new();
                 for pair in history.pairs {
@@ -1251,116 +1532,64 @@ impl Typeql for Local {
     }
 
     fn prepare(&self, req: &PrepareRequest) -> Result<Prepared> {
-        self.lock_entry(&req.entry)?;
-        let generation = self.generation(&req.entry)?;
-        if req.generation != generation {
-            bail!(
-                "вход `{}`: поколение {} не совпадает с объявленным {generation}",
-                req.entry,
-                req.generation
-            );
+        self.prepare_inner(req, None)
+    }
+
+    fn prepare_batch(&self, req: &PrepareRequest, revision: i64) -> Result<Prepared> {
+        self.prepare_inner(req, Some(revision))
+    }
+
+    fn latest(&self, attempt_id: &str, ids: &[Id]) -> Result<HashMap<Id, Option<LogicalState>>> {
+        let att = self.load_attempt(attempt_id)?;
+        if att.phase != Phase::Open
+            || att.batch_revision.is_none()
+            || !self.holds_entry(&att.entry)
+            || !self.owns_entry(&att)?
+        {
+            bail!("попытка {attempt_id}: закреплённый срез недоступен");
         }
-        let k = key(&req.entry);
-
-        // Незавершённая попытка решается до новой поставки. Её же запись задаёт
-        // следующий номер поставки.
-        let mut last: Option<Attempt> = None;
-        if let Some(id) = self.current(&k, generation)? {
-            let mut att = self.load_attempt(&id)?;
-            match att.phase {
-                // Черновик без манифеста: его можно отбросить и перечитать диапазон.
-                Phase::Open => self.abort_draft(&mut att, "черновик отброшен новым prepare")?,
-                Phase::Published => bail!(
-                    "вход `{}`: попытка {} опубликована, исход неизвестен; \
-                     узнайте его через status до новой поставки",
-                    req.entry,
-                    att.id
-                ),
-                _ if !att.delivered => bail!(
-                    "вход `{}`: исход попытки {} ещё не получен; \
-                     спросите status, прежде чем начинать новую поставку",
-                    req.entry,
-                    att.id
-                ),
-                _ => {}
-            }
-            last = Some(att);
+        if self.position_of(&att.entry, &att.key, att.generation)? != pos_opt(&att.expected)? {
+            bail!("попытка {attempt_id}: принятая позиция изменилась");
         }
-
-        // Один писатель: ожидаемая позиция обязана совпасть с принятой.
-        let position = self.position_of(&req.entry, &k, generation)?;
-        if position != req.expected {
-            bail!(
-                "вход `{}`: принятая позиция не та, что ожидал писатель \
-                 (ожидалась {:?}, принята {:?})",
-                req.entry,
-                req.expected,
-                position
-            );
-        }
-
-        // Один формат на ветвь на всю попытку: берём наибольший schema_version.
-        let declared = self.branches(&req.entry)?;
-        let mut versions: Vec<i64> = req.branches.clone();
-        versions.sort_unstable();
-        versions.dedup();
-        let mut formats: Vec<BranchSchema> = Vec::new();
-        for v in &versions {
-            // Действующий формат ветви выбирает сторона TypeQL — здесь это
-            // наибольший объявленный `schema_version`. Прежние раскладки
-            // остаются в истории и в окне, но в новую поставку не идут:
-            // на ветвь в поставке закрепляется ровно один формат.
-            let best = declared
-                .iter()
-                .filter(|b| b.version == *v)
-                .max_by_key(|b| b.schema_version)
-                .ok_or_else(|| anyhow!("вход `{}`: ветвь {v} не объявлена", req.entry))?;
-            formats.push(best.clone());
-        }
-
-        // Номер поставки выводится из последней попытки под блокировкой входа.
-        let batch_id = self.next_batch_id(last.as_ref(), position.as_ref())?;
-        let id = format!(
-            "{k}-g{generation}-b{batch_id}-{}",
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
-        );
-        let root = self.draft_dir(&id);
-        fs::create_dir_all(&root)?;
-
-        let att = Attempt {
-            id: id.clone(),
-            entry: req.entry.clone(),
-            generation,
-            key: k.clone(),
-            batch_id: batch_id.clone(),
-            phase: Phase::Open,
-            delivered: false,
-            reason: None,
-            expected: match &req.expected {
-                Some(p) => pos_to_json(p)?,
-                None => Value::Null,
-            },
-            position: Value::Null,
-            kind: BatchKind::default(),
-            formats: formats.clone(),
-            manifest: Vec::new(),
-            blocks: BTreeMap::new(),
-            checks_left: 0,
+        // Общий замок кэша снимаем до чтения истории: срез попытки читается под
+        // её собственной блокировкой, остальные попытки не ждут.
+        let slot: LatestSlot = {
+            let mut cache = self
+                .latest_cache
+                .lock()
+                .map_err(|_| anyhow!("кэш среза недоступен"))?;
+            Arc::clone(cache.entry(attempt_id.to_owned()).or_default())
         };
-        self.save_attempt(&att)?;
-        store(
-            &self.current_path(&k, generation),
-            &Current {
-                attempt_id: id.clone(),
-            },
-        )?;
-
-        Ok(Prepared {
-            attempt_id: id,
-            batch_id,
-            root,
-            formats,
-        })
+        let mut snapshot = slot.lock().map_err(|_| anyhow!("кэш попытки недоступен"))?;
+        if snapshot.is_none() {
+            *snapshot = Some(self.latest_snapshot(&att)?);
+        }
+        let states = snapshot.as_ref().expect("срез создан");
+        ids.iter()
+            .map(|id| {
+                let state = match states.get(id) {
+                    None => None,
+                    Some(stored) => {
+                        let current = att
+                            .formats
+                            .iter()
+                            .find(|f| f.version == stored.schema.version)
+                            .ok_or_else(|| {
+                                anyhow!(
+                                    "текущий формат ветви {} не закреплён",
+                                    stored.schema.version
+                                )
+                            })?;
+                        Some(LogicalState::from_stored(
+                            &stored.schema,
+                            current,
+                            &stored.row.values,
+                        )?)
+                    }
+                };
+                Ok((id.clone(), state))
+            })
+            .collect()
     }
 
     fn write_part(&self, attempt_id: &str, block: &PartBlock) -> Result<()> {
@@ -1781,4 +2010,251 @@ fn batches(state_dir: &Path, entry: &str, generation: u64) -> Result<Vec<BatchRe
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod batch_latest_tests {
+    use super::*;
+
+    const ENTRY: &str = "raw.TEST";
+
+    fn contracts(versions: &[i64]) -> Contracts {
+        let branches: Vec<Value> = versions
+            .iter()
+            .map(|v| {
+                json!({
+                    "version": v, "schema_version": 1, "table": format!("V{v}"),
+                    "fields": [{"name": "amount", "type": "int"}]
+                })
+            })
+            .collect();
+        serde_json::from_value(json!({"entries": {ENTRY: {"generation": 0, "branches": branches}}}))
+            .unwrap()
+    }
+
+    fn snapshot(tq: &Local, branches: Vec<i64>, populated_second: bool) -> Position {
+        let p = tq
+            .prepare_batch(
+                &PrepareRequest {
+                    entry: ENTRY.into(),
+                    generation: 0,
+                    expected: None,
+                    branches,
+                },
+                1,
+            )
+            .unwrap();
+        let mut parts = Vec::new();
+        for schema in &p.formats {
+            let blocks = if schema.version == 1 {
+                vec![physical::block(
+                    schema,
+                    0,
+                    vec![physical::row(
+                        &p.batch_id,
+                        &Id::Int(1),
+                        &Revision::Int(1),
+                        vec![json!(10)],
+                    )],
+                )]
+            } else if schema.version == 2 && populated_second {
+                vec![physical::block(
+                    schema,
+                    0,
+                    vec![physical::row(
+                        &p.batch_id,
+                        &Id::Int(2),
+                        &Revision::Int(1),
+                        vec![json!(20)],
+                    )],
+                )]
+            } else {
+                Vec::new()
+            };
+            for block in &blocks {
+                tq.write_part(&p.attempt_id, block).unwrap();
+            }
+            parts.push(physical::part_summary(schema, &blocks).unwrap());
+        }
+        let position = Position {
+            batch_revision: Some(1),
+            ..Position::default()
+        };
+        match tq
+            .finish(&FinishRequest {
+                attempt_id: p.attempt_id,
+                kind: BatchKind::Snapshot,
+                parts,
+                position,
+            })
+            .unwrap()
+        {
+            Outcome::Accepted(p) => p,
+            other => panic!("не принят снимок: {other:?}"),
+        }
+    }
+
+    fn next(tq: &Local, position: Position, branches: Vec<i64>) -> Prepared {
+        tq.prepare_batch(
+            &PrepareRequest {
+                entry: ENTRY.into(),
+                generation: 0,
+                expected: Some(position),
+                branches,
+            },
+            2,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn corruption_in_accepted_block_stops_latest_before_finish() {
+        let dir = tempfile::tempdir().unwrap();
+        let tq = Local::open(dir.path(), contracts(&[1])).unwrap();
+        let position = snapshot(&tq, vec![1], false);
+        drop(tq);
+        let path = dir
+            .path()
+            .join("entries")
+            .join(key(ENTRY))
+            .join("g0/batches/1/blocks/v1-s1-b000000.json");
+        let mut block: Value = load(&path).unwrap().unwrap();
+        block["rows"][0]["values"][0] = json!(11);
+        store(&path, &block).unwrap();
+        let tq = Local::open(dir.path(), contracts(&[1])).unwrap();
+        let p = next(&tq, position.clone(), vec![1]);
+        assert!(tq.latest(&p.attempt_id, &[Id::Int(1)]).is_err());
+        assert_eq!(
+            tq.position_of(ENTRY, &key(ENTRY), 0).unwrap(),
+            Some(position)
+        );
+        tq.abort(&p.attempt_id).unwrap();
+    }
+
+    #[test]
+    fn removed_empty_branch_does_not_block_requested_state_after_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let tq = Local::open(dir.path(), contracts(&[1, 2])).unwrap();
+        let position = snapshot(&tq, vec![1, 2], false);
+        drop(tq);
+        let tq = Local::open(dir.path(), contracts(&[1])).unwrap();
+        let p = next(&tq, position, vec![1]);
+        let result = tq.latest(&p.attempt_id, &[Id::Int(1), Id::Int(2)]).unwrap();
+        assert!(result[&Id::Int(1)].is_some());
+        assert_eq!(result[&Id::Int(2)], None);
+        tq.abort(&p.attempt_id).unwrap();
+    }
+    #[test]
+    fn removed_unrequested_branch_does_not_block_requested_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let tq = Local::open(dir.path(), contracts(&[1, 2])).unwrap();
+        let position = snapshot(&tq, vec![1, 2], true);
+        drop(tq);
+        let tq = Local::open(dir.path(), contracts(&[1])).unwrap();
+        let p = next(&tq, position, vec![1]);
+        assert!(tq.latest(&p.attempt_id, &[Id::Int(1)]).unwrap()[&Id::Int(1)].is_some());
+        assert!(tq.latest(&p.attempt_id, &[Id::Int(2)]).is_err());
+        tq.abort(&p.attempt_id).unwrap();
+    }
+    #[test]
+    fn changed_cursor_recovers_pending_before_binding_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let tq = Local::open(dir.path(), contracts(&[1])).unwrap();
+        let prepare = |tq: &Local, expected: Option<Position>| {
+            tq.prepare(&PrepareRequest {
+                entry: ENTRY.into(),
+                generation: 0,
+                expected,
+                branches: vec![1],
+            })
+            .unwrap()
+        };
+        let position = Position {
+            b: Some(Revision::parse(&json!("2026-01-01T00:00:00Z")).unwrap()),
+            h: Some(Revision::parse(&json!("2026-01-01T00:00:00Z")).unwrap()),
+            cursor: crate::model::CursorState {
+                by: Some("event_time".into()),
+                ..Default::default()
+            },
+            binding: "previous-binding".into(),
+            ..Default::default()
+        };
+        let publish = |tq: &Local, p: Prepared, id: i64, kind: BatchKind, pos: Position| {
+            let schema = &p.formats[0];
+            let block = physical::block(
+                schema,
+                0,
+                vec![physical::row(
+                    &p.batch_id,
+                    &Id::Int(id),
+                    &Revision::Int(id),
+                    vec![json!(id)],
+                )],
+            );
+            tq.write_part(&p.attempt_id, &block).unwrap();
+            let parts = vec![physical::part_summary(schema, &[block]).unwrap()];
+            tq.finish(&FinishRequest {
+                attempt_id: p.attempt_id,
+                kind,
+                parts,
+                position: pos,
+            })
+        };
+        let first = prepare(&tq, None);
+        let accepted = match publish(&tq, first, 1, BatchKind::Snapshot, position).unwrap() {
+            Outcome::Accepted(p) => p,
+            other => panic!("{other:?}"),
+        };
+        drop(tq);
+        let tq = Local::open(dir.path(), contracts(&[1]))
+            .unwrap()
+            .with_faults(
+                ENTRY,
+                Faults {
+                    drop_response: true,
+                    ..Default::default()
+                },
+            );
+        let pending = prepare(&tq, Some(accepted.clone()));
+        let pending_id = pending.attempt_id.clone();
+        assert!(publish(&tq, pending, 2, BatchKind::Delta, accepted).is_err());
+        drop(tq);
+        let tq = Local::open(dir.path(), contracts(&[1])).unwrap();
+        let config = crate::config::from_source(
+            "return { ['raw.TEST'] = sync.json('does-not-exist.jsonl'):incremental() }",
+            "test",
+        )
+        .unwrap();
+        let error = crate::engine::run(&tq, &config.jobs[0]).unwrap_err();
+        assert!(format!("{error:#}").contains("привязк"), "{error:#}");
+        let attempt = tq.load_attempt(&pending_id).unwrap();
+        assert_eq!(attempt.phase, Phase::Accepted);
+        assert!(attempt.delivered);
+        let accepted = tq.position_of(ENTRY, &key(ENTRY), 0).unwrap().unwrap();
+        assert_eq!(accepted.batches, 2);
+        assert_eq!(accepted.cursor.by.as_deref(), Some("event_time"));
+    }
+    #[test]
+    fn damaged_accepted_batch_list_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let tq = Local::open(dir.path(), contracts(&[1])).unwrap();
+        let position = snapshot(&tq, vec![1], false);
+        drop(tq);
+        let path = dir
+            .path()
+            .join("entries")
+            .join(key(ENTRY))
+            .join("g0/accepted.json");
+        let mut state: Value = load(&path).unwrap().unwrap();
+        state["batches"] = json!([]);
+        store(&path, &state).unwrap();
+        let tq = Local::open(dir.path(), contracts(&[1])).unwrap();
+        let p = next(&tq, position.clone(), vec![1]);
+        assert!(tq.latest(&p.attempt_id, &[Id::Int(1)]).is_err());
+        assert_eq!(
+            tq.position_of(ENTRY, &key(ENTRY), 0).unwrap(),
+            Some(position)
+        );
+        tq.abort(&p.attempt_id).unwrap();
+    }
 }

@@ -5,7 +5,7 @@
 //! Нагрузка целиком в память не попадает, границы относятся ровно к той же выборке.
 
 use crate::model::*;
-use crate::source::{Bounds, Flow, PageSink, Plan, Source, revision_plan};
+use crate::source::{Bounds, Flow, PageSink, Plan, Source, observed_plan, revision_plan};
 use anyhow::{Result, anyhow, bail};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, SecondsFormat, Utc};
 use postgres::types::{FromSql, Type};
@@ -48,9 +48,15 @@ pub fn open(job: &Job) -> Result<Box<dyn Source>> {
         read_rows: job.batch.read,
         client,
         in_tx: false,
-        rev_ty: None,
+        cursor_ty: None,
         id_ty: None,
+        original_revision_ty: None,
         dup_cols: Vec::new(),
+        by: job.input.by().to_string(),
+        batch_revision: job.input.batch_revision,
+        generated: None,
+        empty_h: None,
+        cursor: CursorState::default(),
     }))
 }
 
@@ -62,12 +68,19 @@ pub struct PgSource {
     read_rows: usize,
     client: Client,
     in_tx: bool,
-    /// Тип колонки `revision`, определённый в срезе опроса.
-    rev_ty: Option<Type>,
+    /// Тип поля курсора C в срезе опроса.
+    cursor_ty: Option<Type>,
     /// Тип колонки `id` в том же срезе.
     id_ty: Option<Type>,
+    /// Тип исходной revision; отсутствует при генерации для поставки.
+    original_revision_ty: Option<Type>,
     /// Имена колонок, встречающиеся в выборке больше одного раза.
     dup_cols: Vec<String>,
+    by: String,
+    batch_revision: bool,
+    generated: Option<i64>,
+    empty_h: Option<Revision>,
+    cursor: CursorState,
 }
 
 impl Drop for PgSource {
@@ -149,10 +162,17 @@ impl Source for PgSource {
     }
 
     fn window_scope(&self) -> WindowScope {
+        if self.batch_revision || self.by != F_REVISION {
+            return WindowScope::All;
+        }
         match self.mode {
             Mode::Full => WindowScope::All,
             Mode::Incremental { .. } => WindowScope::FromB,
         }
+    }
+
+    fn cursor_state(&self) -> CursorState {
+        self.cursor.clone()
     }
 
     fn plan(&mut self, prev: Option<&Position>) -> Result<Plan> {
@@ -161,8 +181,37 @@ impl Source for PgSource {
             .batch_execute("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             .map_err(|e| anyhow!("{}: не удалось открыть срез: {e}", self.label))?;
         self.in_tx = true;
+        self.generated = if self.batch_revision {
+            Some(next_batch_revision(prev)?)
+        } else {
+            None
+        };
+        self.cursor = CursorState::default();
+        self.empty_h = None;
         self.check_schema()?;
+        if self.batch_revision && matches!(self.mode, Mode::Full) {
+            return revision_plan(&self.mode, prev, None, None);
+        }
+        let ty = self.cursor_ty.as_ref().unwrap();
+        let kind = ty.name().to_string();
+        if let Some(old) = prev.and_then(|p| p.cursor.kind.as_ref()) {
+            if old != &kind {
+                bail!(
+                    "{}: тип курсора изменился с `{old}` на `{kind}`",
+                    self.label
+                );
+            }
+        } else if prev.is_some_and(|p| p.b.is_some() || p.h.is_some()) && self.by != F_REVISION {
+            bail!("{}: у прежней позиции нет типа курсора", self.label);
+        }
+        self.cursor.kind = Some(kind);
         let h = self.upper_bound()?;
+        let empty = h.is_none() && matches!(self.mode, Mode::Incremental { .. });
+        self.empty_h = if empty {
+            prev.and_then(|p| p.h.clone())
+        } else {
+            None
+        };
         let rows_bound = match (&self.mode, &h) {
             (
                 Mode::Incremental {
@@ -179,7 +228,25 @@ impl Source for PgSource {
             }
             _ => None,
         };
-        revision_plan(&self.mode, prev, h, rows_bound).map_err(|e| anyhow!("{}: {e}", self.label))
+        let mut plan = if matches!(self.mode, Mode::Incremental { overlap: Overlap::Nanos(n), .. } if n > 0)
+            && self.cursor_ty.as_ref().and_then(rev_scale) == Some("number")
+        {
+            let at: DateTime<Utc> = self
+                .client
+                .query_one("SELECT transaction_timestamp()", &[])
+                .map_err(|e| anyhow!("{}: время среза: {e}", self.label))?
+                .get(0);
+            let (plan, observations) = observed_plan(&self.mode, prev, h, at)?;
+            self.cursor.observations = observations;
+            plan
+        } else {
+            revision_plan(&self.mode, prev, h, rows_bound)
+                .map_err(|e| anyhow!("{}: {e}", self.label))?
+        };
+        if empty {
+            plan.fresh = prev.and_then(|p| p.b.clone());
+        }
+        Ok(plan)
     }
 
     fn read(&mut self, plan: &Plan, sink: &mut dyn PageSink) -> Result<Bounds> {
@@ -209,7 +276,20 @@ impl PgSource {
             .prepare(&format!("SELECT * FROM {}", self.from))
             .map_err(|e| anyhow!("{}: выборка не принята сервером: {e}", self.label))?;
         let cols = stmt.columns();
-        for required in [F_ID, F_REVISION] {
+        let mut required = vec![F_ID];
+        if !self.batch_revision {
+            required.push(F_REVISION);
+        }
+        // Поле курсора нужно только там, где оно читается: при генерации ревизии
+        // полное чтение идёт без границ, а инкремент требует явного `by`.
+        let uses_cursor = !self.batch_revision || matches!(self.mode, Mode::Incremental { .. });
+        if uses_cursor && !required.contains(&self.by.as_str()) {
+            required.push(&self.by);
+        }
+        if self.batch_revision && cols.iter().any(|c| c.name() == F_REVISION) {
+            bail!("{}: revision присутствует при revision=batch", self.label);
+        }
+        for required in required {
             let n = cols.iter().filter(|c| c.name() == required).count();
             match n {
                 1 => {}
@@ -251,55 +331,85 @@ impl PgSource {
                 id_ty.name()
             );
         }
-        let rev = cols.iter().find(|c| c.name() == F_REVISION).unwrap();
-        let ty = rev.type_().clone();
-        if rev_scale(&ty).is_none() {
-            bail!(
-                "{}: тип колонки `revision` — `{}`; допустимы smallint, integer, bigint, \
-                 numeric, timestamp и timestamptz",
-                self.label,
-                ty.name()
-            );
-        }
-        if let Mode::Incremental {
-            upper: Upper::Now, ..
-        } = self.mode
-            && rev_scale(&ty) != Some("time")
-        {
-            bail!(
-                "{}: `upper = \"now\"` применим только к временному курсору, тип `revision` — `{}`",
-                self.label,
-                ty.name()
-            );
-        }
-        self.rev_ty = Some(ty);
+        self.original_revision_ty = if self.batch_revision {
+            None
+        } else {
+            let ty = cols
+                .iter()
+                .find(|c| c.name() == F_REVISION)
+                .unwrap()
+                .type_()
+                .clone();
+            if rev_scale(&ty).is_none() {
+                bail!(
+                    "{}: неподдерживаемый тип revision `{}`",
+                    self.label,
+                    ty.name()
+                );
+            }
+            Some(ty)
+        };
+        let ty = if !uses_cursor {
+            None
+        } else {
+            let ty = cols
+                .iter()
+                .find(|c| c.name() == self.by)
+                .unwrap()
+                .type_()
+                .clone();
+            if rev_scale(&ty).is_none() {
+                bail!(
+                    "{}: неподдерживаемый тип курсора `{}`",
+                    self.label,
+                    ty.name()
+                );
+            }
+            if matches!(self.mode, Mode::Incremental { overlap: Overlap::Num(n), .. } if n != 0)
+                && rev_scale(&ty) == Some("time")
+            {
+                bail!(
+                    "{}: числовое перекрытие неприменимо к временному курсору `{}`",
+                    self.label,
+                    self.by
+                );
+            }
+            if matches!(
+                self.mode,
+                Mode::Incremental {
+                    upper: Upper::Now,
+                    ..
+                }
+            ) && rev_scale(&ty) != Some("time")
+            {
+                bail!("{}: upper=now требует временной курсор", self.label);
+            }
+            Some(ty)
+        };
+        self.cursor_ty = ty;
         self.id_ty = Some(id_ty);
         self.check_keys()
     }
 
     /// Значения ключей в том же срезе: NULL не должен тихо выпасть из окна
-    /// (`WHERE revision <= H` отбросил бы его), `numeric` ключа обязан быть целым.
+    /// (фильтр по C отбросил бы его), `numeric` ключа обязан быть целым и в диапазоне i64.
     fn check_keys(&mut self) -> Result<()> {
         let numeric = |t: &Option<Type>| t.as_ref() == Some(&Type::NUMERIC);
-        let mut checks: Vec<(String, String)> = vec![
-            (
-                format!("__s.\"{F_ID}\" IS NULL"),
-                "NULL в обязательной колонке `id`".into(),
-            ),
-            (
-                format!("__s.\"{F_REVISION}\" IS NULL"),
-                "NULL в обязательной колонке `revision`".into(),
-            ),
-        ];
-        for (name, is_num) in [
-            (F_ID, numeric(&self.id_ty)),
-            (F_REVISION, numeric(&self.rev_ty)),
-        ] {
+        let mut checks: Vec<(String, String)> = Vec::new();
+        let mut keys = vec![(F_ID.to_string(), numeric(&self.id_ty))];
+        if self.cursor_ty.is_some() && self.by != F_ID {
+            keys.push((self.by.clone(), numeric(&self.cursor_ty)));
+        }
+        if self.original_revision_ty.is_some() && self.by != F_REVISION {
+            keys.push((F_REVISION.to_string(), numeric(&self.original_revision_ty)));
+        }
+        for (name, is_num) in keys {
+            let q = format!("__s.\"{}\"", name.replace('"', "\"\""));
+            checks.push((format!("{q} IS NULL"), format!("NULL в `{name}`")));
             if is_num {
-                checks.push((
-                    format!("__s.\"{name}\" <> trunc(__s.\"{name}\")"),
-                    format!("дробное значение numeric в `{name}`: допустим только scale 0"),
-                ));
+                checks.push((format!("{q}::text IN ('NaN','Infinity','-Infinity')"), format!("неконечное значение numeric в `{name}`: требуется целое значение (scale 0) в диапазоне i64")));
+                checks.push((format!("{q} <> trunc({q})"), format!("дробное значение numeric в `{name}`: требуется целое значение (scale 0) в диапазоне i64")));
+                checks.push((format!("{q} < -9223372036854775808 OR {q} > 9223372036854775807"), format!("значение numeric в `{name}` вне диапазона i64: требуется целое значение (scale 0)")));
             }
         }
         let sql = format!(
@@ -331,9 +441,13 @@ impl PgSource {
         Ok(())
     }
 
-    /// H: максимум `revision` по той же выборке либо время источника.
+    fn by_sql(&self) -> String {
+        format!("\"{}\"", self.by.replace('"', "\"\""))
+    }
+
+    /// H: максимум C по той же выборке либо время источника.
     fn upper_bound(&mut self) -> Result<Option<Revision>> {
-        let ty = self.rev_ty.clone().expect("rev_ty");
+        let ty = self.cursor_ty.clone().expect("cursor_ty");
         let sql = match self.mode {
             Mode::Incremental {
                 upper: Upper::Now, ..
@@ -346,7 +460,7 @@ impl PgSource {
                     "SELECT now() AT TIME ZONE 'UTC'".to_string()
                 }
             }
-            _ => format!("SELECT max(__s.\"{F_REVISION}\") FROM {}", self.from),
+            _ => format!("SELECT max(__s.{}) FROM {}", self.by_sql(), self.from),
         };
         let row = self
             .client
@@ -362,11 +476,11 @@ impl PgSource {
         Ok(Some(h))
     }
 
-    /// B для `sync.rows(N)`: ревизия N-й строки с конца среди строк `revision ≤ H`.
+    /// B для `sync.rows(N)`: C N-й строки с конца среди строк `C ≤ H`.
     fn rows_bound(&mut self, n: u64, h: &Revision) -> Result<Option<Revision>> {
         let sql = format!(
-            "SELECT __s.\"{F_REVISION}\" FROM {} WHERE __s.\"{F_REVISION}\" <= {} \
-             ORDER BY __s.\"{F_REVISION}\" DESC OFFSET {} LIMIT 1",
+            "SELECT __s.{0} FROM {1} WHERE __s.{0} <= {2} ORDER BY __s.{0} DESC OFFSET {3} LIMIT 1",
+            self.by_sql(),
             self.from,
             self.literal(h)?,
             n - 1
@@ -381,19 +495,19 @@ impl PgSource {
         };
         let v = key_value(decode(row, 0, row.columns()[0].type_(), F_REVISION)?);
         if v.is_null() {
-            bail!("{}: NULL в колонке `revision`", self.label);
+            bail!("{}: NULL в колонке курсора `{}`", self.label, self.by);
         }
         Ok(Some(
             Revision::parse(&v).map_err(|e| anyhow!("{}: B: {e}", self.label))?,
         ))
     }
 
-    /// Литерал границы с приведением к типу колонки `revision`.
+    /// Литерал границы с приведением к типу курсора C.
     fn literal(&self, r: &Revision) -> Result<String> {
         let ty = self
-            .rev_ty
+            .cursor_ty
             .as_ref()
-            .ok_or_else(|| anyhow!("{}: тип `revision` не определён", self.label))?;
+            .ok_or_else(|| anyhow!("{}: тип курсора не определён", self.label))?;
         let scale = rev_scale(ty).unwrap_or("");
         // Числовую границу приводим к bigint, а не к типу колонки: H − overlap
         // может выйти за диапазон smallint и сломать корректный опрос.
@@ -431,14 +545,16 @@ impl PgSource {
         let mut conds: Vec<String> = Vec::new();
         if let Some(l) = &plan.lower {
             conds.push(format!(
-                "__s.\"{F_REVISION}\" >= {}",
+                "__s.{} >= {}",
+                self.by_sql(),
                 self.literal(l)
                     .map_err(|e| anyhow!("нижняя граница: {e}"))?
             ));
         }
         if let Some(h) = &plan.upper {
             conds.push(format!(
-                "__s.\"{F_REVISION}\" <= {}",
+                "__s.{} <= {}",
+                self.by_sql(),
                 self.literal(h)
                     .map_err(|e| anyhow!("верхняя граница: {e}"))?
             ));
@@ -448,10 +564,22 @@ impl PgSource {
         } else {
             format!(" WHERE {}", conds.join(" AND "))
         };
-        // Устойчивый порядок внутри опроса: группа равных `revision` не разрывается
-        // произвольно между страницами.
+        let mut order = Vec::new();
+        if self.cursor_ty.is_some() {
+            order.push(self.by.clone());
+        }
+        for name in [F_ID, F_REVISION] {
+            if (name != F_REVISION || !self.batch_revision) && !order.iter().any(|x| x == name) {
+                order.push(name.to_string());
+            }
+        }
+        let order = order
+            .iter()
+            .map(|n| format!("__s.\"{}\"", n.replace('"', "\"\"")))
+            .collect::<Vec<_>>()
+            .join(", ");
         Ok(format!(
-            "SELECT * FROM {}{where_sql} ORDER BY __s.\"{F_REVISION}\", __s.\"{F_ID}\"",
+            "SELECT * FROM {}{where_sql} ORDER BY {order}",
             self.from
         ))
     }
@@ -495,7 +623,7 @@ impl PgSource {
         }
         Ok(Bounds {
             b: plan.fresh.clone(),
-            h: plan.upper.clone(),
+            h: plan.upper.clone().or_else(|| self.empty_h.clone()),
             offsets: BTreeMap::new(),
             complete,
         })
@@ -508,7 +636,12 @@ impl PgSource {
     fn record(&self, row: &Row, sink: &dyn PageSink, local: &mut PairSet) -> Result<Record> {
         let cols = row.columns();
         let find = |name: &str| cols.iter().position(|c| c.name() == name).unwrap();
-        let (id_i, rev_i) = (find(F_ID), find(F_REVISION));
+        let id_i = find(F_ID);
+        let rev_i = if self.batch_revision {
+            None
+        } else {
+            Some(find(F_REVISION))
+        };
         let mut keys = Map::new();
         keys.insert(
             F_ID.into(),
@@ -519,10 +652,14 @@ impl PgSource {
         );
         keys.insert(
             F_REVISION.into(),
-            key_value(
-                decode(row, rev_i, cols[rev_i].type_(), F_REVISION)
-                    .map_err(|e| anyhow!("{}: {e}", self.label))?,
-            ),
+            if let Some(i) = rev_i {
+                key_value(
+                    decode(row, i, cols[i].type_(), F_REVISION)
+                        .map_err(|e| anyhow!("{}: {e}", self.label))?,
+                )
+            } else {
+                Value::from(self.generated.expect("batch revision"))
+            },
         );
         let mut rec =
             Record::from_json(Value::Object(keys)).map_err(|e| anyhow!("{}: {e}", self.label))?;
@@ -532,7 +669,7 @@ impl PgSource {
             bail!("{}: пустой `id`", self.label);
         }
         let pair = rec.pair();
-        if sink.known(&pair) || !local.insert(pair) {
+        if !self.batch_revision && (sink.known(&pair) || !local.insert(pair)) {
             return Ok(rec);
         }
         // Новая пара: только теперь разбираем полезные поля.
@@ -544,7 +681,7 @@ impl PgSource {
             );
         }
         for (i, c) in cols.iter().enumerate() {
-            if i == id_i || i == rev_i {
+            if i == id_i || Some(i) == rev_i {
                 continue;
             }
             rec.fields.insert(
@@ -560,7 +697,7 @@ impl PgSource {
 // Значения
 // ---------------------------------------------------------------------------
 
-/// Шкала курсора по типу колонки `revision`.
+/// Шкала курсора по типу колонки.
 fn rev_scale(ty: &Type) -> Option<&'static str> {
     if [Type::INT2, Type::INT4, Type::INT8, Type::NUMERIC].contains(ty) {
         Some("number")

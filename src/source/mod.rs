@@ -87,6 +87,10 @@ pub trait Source: Send {
         WindowScope::FromB
     }
 
+    fn cursor_state(&self) -> CursorState {
+        CursorState::default()
+    }
+
     /// Зафиксировать H и вычислить B по принятой позиции. Срез фиксируется один раз.
     fn plan(&mut self, prev: Option<&Position>) -> Result<Plan>;
 
@@ -160,6 +164,56 @@ pub fn revision_plan(
     })
 }
 
+/// Временное перекрытие числового курсора по подтверждённым наблюдениям.
+pub fn observed_plan(
+    mode: &Mode,
+    prev: Option<&Position>,
+    high: Option<Revision>,
+    at: chrono::DateTime<chrono::Utc>,
+) -> Result<(Plan, Vec<Observation>)> {
+    let Mode::Incremental {
+        overlap: Overlap::Nanos(ns),
+        upper,
+    } = *mode
+    else {
+        bail!("ожидалось временное перекрытие числового курсора");
+    };
+    if ns <= 0 {
+        bail!("ожидалось положительное перекрытие");
+    }
+    let ns = i64::try_from(ns).map_err(|_| anyhow::anyhow!("перекрытие вне диапазона"))?;
+    let cutoff = at
+        .checked_sub_signed(chrono::Duration::nanoseconds(ns))
+        .ok_or_else(|| anyhow::anyhow!("переполнение времени отсечки"))?;
+    let mut plan = revision_plan(
+        &Mode::Incremental {
+            overlap: Overlap::Zero,
+            upper,
+        },
+        prev,
+        high.clone(),
+        None,
+    )?;
+    let old = prev
+        .map(|p| p.cursor.observations.as_slice())
+        .unwrap_or(&[]);
+    if old.windows(2).any(|w| w[0].at > w[1].at) || old.last().is_some_and(|o| o.at > at) {
+        bail!("время наблюдения курсора движется назад");
+    }
+    let anchor = old.iter().rposition(|o| o.at <= cutoff);
+    plan.fresh = anchor
+        .map(|i| Revision::Int(old[i].high))
+        .or_else(|| prev.and_then(|p| p.b.clone()));
+    let mut observations = old[anchor.unwrap_or(0)..].to_vec();
+    if let Some(h) = high {
+        let Revision::Int(high) = h else {
+            bail!("ожидался числовой курсор");
+        };
+        observations.push(Observation { at, high });
+    }
+    Ok((plan, observations))
+}
+
 /// Кольцо последних N ревизий для `sync.rows(N)`.
 /// Держит только ревизии, не нагрузку.
 pub struct RowsWindow {
@@ -198,6 +252,7 @@ impl RowsWindow {
 
 /// Открыть коннектор по описанию источника.
 pub fn open(job: &Job) -> Result<Box<dyn Source>> {
+    job.input.validate(&job.source, &job.mode)?;
     match &job.source {
         SourceSpec::Json { path } => Ok(Box::new(json::JsonSource::new(path.clone(), job)?)),
         #[cfg(feature = "pg")]
@@ -220,5 +275,54 @@ pub fn open(job: &Job) -> Result<Box<dyn Source>> {
         SourceSpec::Connector { .. } => {
             bail!("сборка без HTTP-коннектора: пересоберите с `--features http`")
         }
+    }
+}
+
+#[cfg(test)]
+mod observed_tests {
+    use super::*;
+    use chrono::{TimeZone, Utc};
+
+    #[test]
+    fn confirmed_observations_and_cutoff_keep_old_read_window() {
+        let t = |s| Utc.timestamp_opt(s, 0).unwrap();
+        let mode = Mode::Incremental {
+            overlap: Overlap::Nanos(10_000_000_000),
+            upper: Upper::Max,
+        };
+        let prev = Position {
+            snapshot_done: true,
+            b: Some(Revision::Int(5)),
+            h: Some(Revision::Int(100)),
+            cursor: CursorState {
+                kind: Some("number".into()),
+                by: None,
+                observations: vec![
+                    Observation { at: t(0), high: 80 },
+                    Observation {
+                        at: t(10),
+                        high: 100,
+                    },
+                ],
+            },
+            ..Default::default()
+        };
+        let (plan, obs) =
+            observed_plan(&mode, Some(&prev), Some(Revision::Int(120)), t(20)).unwrap();
+        assert_eq!(plan.lower, Some(Revision::Int(5)));
+        assert_eq!(plan.fresh, Some(Revision::Int(100)));
+        assert_eq!(obs.len(), 2);
+        assert_eq!(obs[0].high, 100);
+        let (early, _) =
+            observed_plan(&mode, Some(&prev), Some(Revision::Int(120)), t(15)).unwrap();
+        assert_eq!(early.fresh, Some(Revision::Int(80)));
+        let (first, _) = observed_plan(&mode, None, Some(Revision::Int(10)), t(20)).unwrap();
+        assert_eq!(first.fresh, None);
+        assert!(observed_plan(&mode, Some(&prev), Some(Revision::Time(t(20))), t(20)).is_err());
+        let huge = Mode::Incremental {
+            overlap: Overlap::Nanos(i128::MAX),
+            upper: Upper::Max,
+        };
+        assert!(observed_plan(&huge, None, Some(Revision::Int(1)), t(20)).is_err());
     }
 }
