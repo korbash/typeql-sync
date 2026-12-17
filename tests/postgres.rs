@@ -247,7 +247,6 @@ fn at(b: Revision, h: Revision) -> Position {
     Position {
         b: Some(b),
         h: Some(h),
-        snapshot_done: true,
         ..Default::default()
     }
 }
@@ -297,7 +296,6 @@ fn scenario_full(c: &mut Client) -> Result<()> {
     )?;
     let j = job(pg_table("full_orders"), Mode::Full, 1000);
     let (plan, bounds, sink) = poll(&j, None)?;
-    assert_eq!(plan.kind, BatchKind::Snapshot);
     assert_eq!(
         rev(&plan.lower),
         "-",
@@ -340,18 +338,12 @@ fn scenario_bounds(c: &mut Client) -> Result<()> {
     // overlap = 0: нижняя граница свежей части равна H, граничная группа перечитывается.
     let j0 = job(pg_table("b_orders"), inc(Overlap::Zero), 1000);
     let (p, b, s) = poll(&j0, None)?;
-    assert_eq!(
-        p.kind,
-        BatchKind::Snapshot,
-        "первый опрос поколения — снимок"
-    );
     assert_eq!(rev(&p.lower), "-");
     assert_eq!(rev(&b.h), "100");
     assert_eq!(rev(&b.b), "100");
     assert_eq!(s.pairs().len(), 6);
 
-    let (p, _, s) = poll(&j0, Some(&num(100, 100)))?;
-    assert_eq!(p.kind, BatchKind::Delta);
+    let (_, _, s) = poll(&j0, Some(&num(100, 100)))?;
     assert_eq!(
         s.pairs(),
         vec![(6, 100)],
@@ -930,7 +922,6 @@ fn scenario_by(c: &mut Client) -> Result<()> {
         b: bounds.b,
         h: bounds.h,
         cursor: src.cursor_state(),
-        snapshot_done: true,
         ..Default::default()
     };
     drop(src);
@@ -1008,7 +999,7 @@ fn scenario_engine_by(c: &mut Client) -> Result<()> {
     );
     drop(tq);
     // Искусственно состариваем только наблюдение в синтетическом состоянии Local.
-    let file = state.path().join("entries/raw.TEST/g0/accepted.json");
+    let file = state.path().join("entries/raw.TEST/g0/checkpoint.json");
     let mut state_json: serde_json::Value = serde_json::from_slice(&std::fs::read(&file)?)?;
     state_json["position"]["cursor"]["observations"][0]["at"] =
         serde_json::json!("2020-01-01T00:00:00Z");
@@ -1029,6 +1020,11 @@ fn scenario_engine_by(c: &mut Client) -> Result<()> {
     assert_eq!(local::accepted(state.path(), "raw.TEST")?.len(), 1);
     drop(failing);
     let restarted = Local::open(state.path(), contracts)?;
+    assert!(matches!(
+        engine::run(&restarted, &j)?.outcome,
+        Outcome::Rejected { .. }
+    ));
+    restarted.allow_retry_after_rejection("raw.TEST")?;
     let accepted = engine::run(&restarted, &j)?;
     assert!(matches!(accepted.outcome, Outcome::Accepted(_)));
     assert!(

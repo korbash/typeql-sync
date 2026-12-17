@@ -395,7 +395,7 @@ fn known_pair_with_invalid_label_is_skipped_before_payload() {
         (200, "[]".to_string())
     });
     let case = Case::new(
-        &pager_config(READ2),
+        &pager_config(READ2).replace(":full()", ":full { missing = 'keep' }"),
         &contracts(&["raw.ORDERS"]),
         &[("TYPEQL_SYNC_SHOP", &api.url(""))],
     );
@@ -647,15 +647,14 @@ fn connector_to_clickhouse() {
     );
 }
 
-/// Поток: `bytes = 1` закрывает блок на каждой `api:emit`, поэтому строки
-/// первой страницы должны уйти в ClickHouse ещё до следующего запроса GET.
+/// Даже при bytes = 1 в ClickHouse нельзя выдать оборванный срез.
 /// Ошибка этого запроса погашена `pcall`, но дальнейшие обращения к HTTP
 /// заблокированы, а прогресс не движется.
 ///
 /// Один сервер обслуживает и API, и ClickHouse: по общему журналу виден
 /// точный порядок обращений.
 #[test]
-fn rows_reach_clickhouse_before_the_next_request() {
+fn incomplete_snapshot_never_reaches_clickhouse() {
     let srv = mock(|req| match req.route() {
         "/ch" => (200, String::new()),
         "/api/orders" => {
@@ -696,23 +695,7 @@ fn rows_reach_clickhouse_before_the_next_request() {
 
     case.run("raw.ORDERS").code(1).lacks("принято");
 
-    assert_eq!(
-        srv.routes(),
-        vec!["/api/orders", "/ch", "/ch", "/api/orders"],
-        "обе строки страницы должны уйти в ClickHouse до следующего GET, \
-         а после отказа HTTP должен быть закрыт"
-    );
-    let rows = staging(
-        &srv.hits()
-            .iter()
-            .filter(|r| r.route() == "/ch")
-            .cloned()
-            .collect::<Vec<_>>(),
-    );
-    let mut ids: Vec<i64> = rows.iter().map(|r| num(&r.id)).collect();
-    ids.sort();
-    assert_eq!(ids, vec![1, 2], "в ClickHouse ушли не те строки");
-
+    assert_eq!(srv.routes(), vec!["/api/orders", "/api/orders"]);
     // Приёма не было: принятых поставок нет, повтор читает те же состояния как новые.
     let accepted = case.run_with("raw.ORDERS", &["--accepted"]);
     accepted.code(0);
@@ -765,15 +748,22 @@ fn swallowed_bad_get_still_fails_the_entry() {
     );
 }
 
-/// Повтор уже отобранной пары пропускается до разбора нагрузки: ни функция,
+/// Повтор уже опубликованной пары пропускается до разбора нагрузки: ни функция,
 /// ни разреженная таблица в полях не должны даже разбираться.
 #[test]
 fn repeat_with_unconvertible_payload_is_skipped() {
-    let srv = mock(|_| (200, "[]".to_string()));
+    let run = AtomicUsize::new(0);
+    let srv = mock(move |_| {
+        (
+            200,
+            format!("{{\"run\":{}}}", run.fetch_add(1, Ordering::SeqCst)),
+        )
+    });
     let lua = r#"
         return {
             ["raw.ORDERS"] = sync.connector("shop", function(api)
                 api:emit { id = 1, revision = 1, amount = "10" }
+                if api:get("/run").run == 0 then return end
                 api:emit { id = 1, revision = 1, bad = function() end }
                 api:emit { id = 1, revision = 1, bad = { [2] = 42 } }
             end):full(),
@@ -784,10 +774,11 @@ fn repeat_with_unconvertible_payload_is_skipped() {
         &contracts(&["raw.ORDERS"]),
         &[("TYPEQL_SYNC_SHOP", &srv.url(""))],
     );
+    case.run("raw.ORDERS").code(0).has("new=1");
     case.run("raw.ORDERS")
         .code(0)
-        .has("read=3 repeated=2 new=1 rejected=0")
-        .has("принято");
+        .has("read=3 repeated=3 new=0 rejected=0")
+        .has("без поставки");
 }
 
 /// Таблица из ответа API, дополненная строковым ключом, перестаёт быть

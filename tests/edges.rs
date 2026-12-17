@@ -1,5 +1,5 @@
 //! Точечные регрессии: однозначность привязки позиции, синтаксис десятичного
-//! значения и требование смещений для уже принятого снимка. Только синтетика.
+//! значения и требование смещений для уже принятой поставки. Только синтетика.
 
 use typeql_sync::model::*;
 
@@ -71,37 +71,33 @@ fn decimal_accepts_numbers_only() {
     assert!(d.accepts(&serde_json::json!("150.00")));
 }
 
-/// Уже принятый снимок без смещений не даёт права начать дельту: позиция чтения
-/// не доказана. Первый запуск с подтверждённым снимком по-прежнему работает.
+/// Уже принятая поставка без смещений не даёт права начать дельту: позиция чтения
+/// не доказана. Первый запуск читает доступный диапазон.
 #[cfg(feature = "kafka")]
 #[test]
-fn accepted_snapshot_requires_offsets() {
+fn accepted_delta_requires_offsets() {
     use std::collections::BTreeMap;
     use typeql_sync::source::kafka::plan_offsets;
 
     let marks = BTreeMap::from([(0, (5i64, 9i64))]);
 
     let accepted_without_offsets = Position {
-        snapshot_done: true,
         ..Position::default()
     };
-    let err = plan_offsets(&marks, Some(&accepted_without_offsets), true)
-        .expect_err("смещения обязательны для принятого снимка");
+    let err = plan_offsets(&marks, Some(&accepted_without_offsets))
+        .expect_err("смещения обязательны для принятой поставки");
     let text = format!("{err:#}");
     assert!(text.contains("смещени"), "{text}");
 
-    // Первый запуск: снимок ещё не принят, начальный диапазон подтверждён.
-    let first = plan_offsets(&marks, None, true).expect("первое подключение");
-    assert_eq!(first.kind, BatchKind::Snapshot);
+    // Первый запуск читает с начала доступного журнала.
+    let first = plan_offsets(&marks, None).expect("первое подключение");
     assert_eq!(first.offsets, BTreeMap::from([(0, (5, 9))]));
 
     // Дельта с сохранёнными смещениями не меняется.
     let prev = Position {
-        snapshot_done: true,
         offsets: BTreeMap::from([(0, 7i64)]),
         ..Position::default()
     };
-    let delta = plan_offsets(&marks, Some(&prev), false).expect("дельта");
-    assert_eq!(delta.kind, BatchKind::Delta);
+    let delta = plan_offsets(&marks, Some(&prev)).expect("дельта");
     assert_eq!(delta.offsets, BTreeMap::from([(0, (7, 9))]));
 }

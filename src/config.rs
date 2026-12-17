@@ -203,12 +203,6 @@ fn source_from(spec: &Table, src: &str) -> Result<SourceSpec> {
         "kafka" => SourceSpec::Kafka {
             conn: spec.raw_get("connection").lua()?,
             topic: spec.raw_get("topic").lua()?,
-            // Служебные ключи `_batch`, `_versions`, `_initial_snapshot`:
-            // одноимённые поля перекрыли бы методы цепочки в Lua.
-            initial_snapshot: spec
-                .raw_get::<Option<bool>>("_initial_snapshot")
-                .lua()?
-                .unwrap_or(false),
         },
         "mongo" => SourceSpec::Mongo {
             conn: spec.raw_get("connection").lua()?,
@@ -271,10 +265,7 @@ fn mode_from(spec: &Table, source: &SourceSpec) -> Result<Mode> {
     // Для Kafka параметры курсора `revision` неприменимы — молча их не теряем.
     if kafka {
         match mode {
-            Mode::Full => bail!(
-                "Kafka: :full() неприменим, полный снимок подтверждается \
-                 через :initial_snapshot(), а диапазон задают смещения партиций"
-            ),
+            Mode::Full => bail!("Kafka: :full() неприменим, диапазон задают смещения партиций"),
             Mode::Incremental {
                 upper: Upper::Now, ..
             } => bail!(
@@ -297,6 +288,11 @@ fn mode_from(spec: &Table, source: &SourceSpec) -> Result<Mode> {
 /// Умолчания — чтение по `revision` и готовая ревизия поставщика.
 fn input_from(spec: &Table) -> Result<InputOptions> {
     Ok(InputOptions {
+        max_missing_percent: spec.raw_get::<Option<u8>>("max_missing_percent").lua()?,
+        keep_missing: spec
+            .raw_get::<Option<bool>>("keep_missing")
+            .lua()?
+            .unwrap_or(false),
         by: spec.raw_get::<Option<String>>("by").lua()?,
         batch_revision: spec
             .raw_get::<Option<bool>>("batch_revision")
@@ -396,7 +392,6 @@ mod tests {
             ]]:incremental(),
             ["raw.COUNTRIES"] = pg:table("countries"):full(),
             ["raw.EVENTS"] = sync.kafka("events"):topic("orders")
-                :initial_snapshot()
                 :incremental{}
                 :versions{ match = "strict", unknown = "stop" },
             ["raw.LOCAL"] = sync.json("orders.jsonl"):full(),
@@ -478,7 +473,6 @@ mod tests {
             SourceSpec::Kafka {
                 conn: "events".into(),
                 topic: "orders".into(),
-                initial_snapshot: true
             }
         );
         assert_eq!(
@@ -1118,29 +1112,26 @@ mod tests {
     #[test]
     fn kafka_не_требует_режима_но_не_терпит_курсора_revision() {
         // Диапазон журнала задают смещения партиций: цепочки хватает самой по себе.
-        let c = ok(r#"return { a = sync.kafka("ev"):topic("t"):initial_snapshot() }"#);
+        let c = ok(r#"return { a = sync.kafka("ev"):topic("t") }"#);
         let job = c.job("a").unwrap();
         assert_eq!(
             job.source,
             SourceSpec::Kafka {
                 conn: "ev".into(),
                 topic: "t".into(),
-                initial_snapshot: true
             }
         );
         assert_eq!(job.mode, Mode::default());
         assert_eq!(job.batch, Batch::default());
 
         // :batch и :versions остаются применимыми
-        let c = ok(
-            r#"return { a = sync.kafka("ev"):topic("t"):initial_snapshot()
-                        :batch{ write = 10 }:versions{ unknown = "stop" } }"#,
-        );
+        let c = ok(r#"return { a = sync.kafka("ev"):topic("t")
+                        :batch{ write = 10 }:versions{ unknown = "stop" } }"#);
         assert_eq!(c.job("a").unwrap().batch.write, 10);
 
         // Несовместимые параметры курсора не игнорируются
         err_has(
-            r#"return { a = sync.kafka("ev"):topic("t"):initial_snapshot():full() }"#,
+            r#"return { a = sync.kafka("ev"):topic("t"):full() }"#,
             ":full() неприменим",
         );
         err_has(
@@ -1150,23 +1141,23 @@ mod tests {
     }
 
     #[test]
-    fn подтверждение_снимка_только_для_kafka() {
-        err_has(
-            r#"return { a = sync.postgres("shop"):table("t"):initial_snapshot():full() }"#,
-            "только",
-        );
-        err_has(
-            r#"return { a = sync.json("f.jsonl"):initial_snapshot():full() }"#,
-            "Kafka",
-        );
-        // без подтверждения конфиг принимается, вход останавливает коннектор
+    fn старое_подтверждение_первой_поставки_не_поддерживается() {
+        for source in [
+            r#"sync.postgres("shop"):table("t")"#,
+            r#"sync.json("f.jsonl")"#,
+            r#"sync.kafka("ev"):topic("t")"#,
+        ] {
+            err_has(
+                &format!("return {{ a = {source}:initial_snapshot() }}"),
+                "initial_snapshot",
+            );
+        }
         let c = ok(r#"return { a = sync.kafka("ev"):topic("t"):incremental() }"#);
         assert_eq!(
             c.job("a").unwrap().source,
             SourceSpec::Kafka {
                 conn: "ev".into(),
                 topic: "t".into(),
-                initial_snapshot: false
             }
         );
     }

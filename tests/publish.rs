@@ -385,7 +385,6 @@ fn manifest_of(batch_id: u64, parts: &[(u64, u64, u64)]) -> Value {
         "source": "raw.USERS",
         "generation": "initial",
         "batch_id": batch_id,
-        "kind": "delta",
         "breaking": false,
         "parts": parts.iter()
             .map(|(v, s, r)| json!({"version": v, "schema_version": s, "expected_rows": r}))
@@ -403,33 +402,21 @@ fn hex64(seed: u64) -> String {
 
 /// Полная квитанция сервера по манифесту.
 fn receipt_for(m: &Value, published_at: &str) -> Value {
-    let parts: Vec<Value> = m["parts"]
+    let rows: u64 = m["parts"]
         .as_array()
-        .expect("части")
+        .unwrap()
         .iter()
-        .map(|p| {
-            json!({
-                "version": p["version"],
-                "schema_version": p["schema_version"],
-                "rows": p["expected_rows"],
-                "content_hash": hex64(p["version"].as_u64().unwrap_or(0) + 1),
-            })
-        })
-        .collect();
-    let rows: u64 = parts
-        .iter()
-        .map(|p| p["rows"].as_u64().expect("строки"))
+        .map(|p| p["expected_rows"].as_u64().unwrap())
         .sum();
     json!({
         "status": "published",
         "source": m["source"],
         "generation": m["generation"],
         "batch_id": m["batch_id"],
-        "kind": m["kind"],
         "breaking": m.get("breaking").cloned().unwrap_or(Value::Bool(false)),
         "published_at": published_at,
         "rows": rows,
-        "parts": parts,
+        "content_hash": if rows == 0 {typeql_sync::protocol::batch_hash(&[])} else {"a".repeat(64)},
     })
 }
 
@@ -464,7 +451,7 @@ fn check_request(r: &Req, m: &Value) {
     assert!(ct.contains("application/json"), "Content-Type: {ct}");
     let sent = r.json();
     let obj = sent.as_object().expect("тело запроса — объект");
-    for key in ["source", "generation", "batch_id", "kind", "parts"] {
+    for key in ["source", "generation", "batch_id", "parts"] {
         assert_eq!(
             obj.get(key),
             m.get(key),
@@ -472,14 +459,7 @@ fn check_request(r: &Req, m: &Value) {
         );
     }
     for key in obj.keys() {
-        let known = [
-            "source",
-            "generation",
-            "batch_id",
-            "kind",
-            "breaking",
-            "parts",
-        ];
+        let known = ["source", "generation", "batch_id", "breaking", "parts"];
         assert!(known.contains(&key.as_str()), "в запросе лишнее поле {key}");
     }
     // `breaking` по умолчанию ложен: либо отсутствует, либо ровно false.
@@ -736,47 +716,35 @@ fn unsound_receipt_fails_and_blocks_replay() {
             "published_at числом",
             edit(&|r| r["published_at"] = json!(1_765_000_000)),
         ),
-        ("лишнее поле", edit(&|r| r["extra"] = json!(MARK))),
+        (
+            "отсутствует хеш",
+            edit(&|r| {
+                r.as_object_mut().unwrap().remove("content_hash");
+            }),
+        ),
         ("чужой batch_id", edit(&|r| r["batch_id"] = json!(43))),
         ("чужой source", edit(&|r| r["source"] = json!("raw.ORDERS"))),
         (
-            "kind объектом",
-            edit(&|r| r["kind"] = json!({"delta": null})),
+            "content_hash объектом",
+            edit(&|r| r["content_hash"] = json!({"hash": null})),
         ),
         ("breaking не тот", edit(&|r| r["breaking"] = json!(true))),
         ("сумма строк не сходится", edit(&|r| r["rows"] = json!(1))),
         (
-            "строки части не те",
+            "старый ответ с parts",
             edit(&|r| {
-                r["parts"][1]["rows"] = json!(1);
-                r["rows"] = json!(2);
-            }),
-        ),
-        (
-            "часть потеряна",
-            edit(&|r| {
-                let first = r["parts"][0].clone();
-                r["parts"] = json!([first]);
-                r["rows"] = json!(1);
+                r.as_object_mut().unwrap().remove("content_hash");
+                r["parts"] =
+                    json!([{"version":0,"schema_version":2,"rows":1,"content_hash":hex64(1)}]);
             }),
         ),
         (
             "content_hash не hex64",
-            edit(&|r| r["parts"][0]["content_hash"] = json!("NOTAHASH")),
+            edit(&|r| r["content_hash"] = json!("NOTAHASH")),
         ),
         (
-            "чужой schema_version",
-            edit(&|r| r["parts"][0]["schema_version"] = json!(9)),
-        ),
-        (
-            "часть массивом вместо объекта",
-            edit(&|r| {
-                r["parts"][0] = json!([0, 2, 1, hex64(1)]);
-            }),
-        ),
-        (
-            "parts объектом вместо массива",
-            edit(&|r| r["parts"] = json!({"0": {}})),
+            "чужое поколение",
+            edit(&|r| r["generation"] = json!("wrong")),
         ),
         (
             "квитанция массивом вместо объекта",
@@ -958,6 +926,11 @@ fn invalid_manifests_stop_before_any_request() {
             "лишнее поле части",
             edit(&|m| m["parts"][0]["content_hash"] = json!(hex64(1))),
         ),
+        ("старое поле kind", edit(&|m| m["kind"] = json!("delta"))),
+        (
+            "старое значение kind",
+            edit(&|m| m["kind"] = json!("snapshot")),
+        ),
         ("неизвестный kind", edit(&|m| m["kind"] = json!("full"))),
         (
             "kind объектом",
@@ -980,7 +953,7 @@ fn invalid_manifests_stop_before_any_request() {
         (
             "дубль ключа",
             r#"{"source":"raw.USERS","source":"raw.ORDERS","generation":"initial",
-                "batch_id":42,"kind":"delta","parts":[{"version":0,"schema_version":1,
+                "batch_id":42,"parts":[{"version":0,"schema_version":1,
                 "expected_rows":0}]}"#
                 .to_string(),
         ),
@@ -997,4 +970,61 @@ fn invalid_manifests_stop_before_any_request() {
         );
         case.untouched(&body);
     }
+}
+
+#[test]
+fn standalone_compares_expected_batch_hash_before_replay() {
+    let m = manifest();
+    let case = Case::new(&m.to_string());
+    let srv = happy(m);
+    case.publish(
+        &srv,
+        &["--expected-hash", &"f".repeat(64), "--check-replay"],
+    )
+    .failed()
+    .mentions("content_hash");
+    assert_eq!(srv.posts().len(), 1);
+}
+
+#[test]
+fn receipt_allows_extensions_without_exposing_them() {
+    let m = manifest();
+    let mut extended = receipt_for(&m, STAMP);
+    extended["extra"] = json!({"note":MARK});
+    extended["kind"] = json!({"delta":null});
+    let srv = mock(move |r| match r.route() {
+        "/readyz" => ready(),
+        _ => Resp::Json(200, extended.to_string()),
+    });
+    let case = Case::new(&m.to_string());
+    let run = case.publish(&srv, &[]);
+    run.ok();
+    assert_eq!(run.receipt(), receipt_for(&m, STAMP));
+}
+
+#[test]
+fn gateway_url_rejects_nonlocal_http_before_transport_and_allows_loopback() {
+    let m = manifest();
+    let case = Case::new(&m.to_string());
+    let run = |url: &str| {
+        Command::new(BIN)
+            .current_dir(case.dir.path())
+            .args(["publish", "--manifest", &case.manifest_path()])
+            .env("TYPEQL_SYNC_SERVER_URL", url)
+            .env("TYPEQL_SYNC_LOADER_TOKEN", TOKEN)
+            .output()
+            .unwrap()
+    };
+    let result = run("http://gateway.invalid");
+    assert!(!result.status.success());
+    let err = String::from_utf8_lossy(&result.stderr);
+    assert!(err.contains("https") && !err.contains(TOKEN), "{err}");
+    let srv = happy(m);
+    let ok = run(&format!("http://127.0.0.1:{}", srv.port));
+    assert!(
+        ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    assert_eq!(srv.posts().len(), 1);
 }

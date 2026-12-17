@@ -1,15 +1,15 @@
 //! Локальный поток JSON Lines: одна запись на строку.
 //! Нужен для воспроизводимой проверки всего пути обработки без внешних систем.
 //!
-//! Файл синтетический и маленький, поэтому срез замораживается один раз за опрос:
-//! `plan` и `read` работают по одному и тому же списку записей. Так граница H,
+//! Полное чтение фиксирует файл на диске. Инкрементальный пример работает
+//! по замороженному списку записей. Так граница H,
 //! граница `rows(N)` и само чтение не могут разъехаться из-за правки файла.
 
 use super::{Bounds, Flow, PageSink, Plan, RowsWindow, Source, observed_plan, revision_plan};
 use crate::model::*;
 use anyhow::{Context, Result, anyhow, bail};
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Seek};
 use std::path::PathBuf;
 
 pub struct JsonSource {
@@ -17,6 +17,7 @@ pub struct JsonSource {
     mode: Mode,
     read: usize,
     /// Замороженный срез опроса. Заполняется один раз, до вычисления границ.
+    spool: Option<File>,
     frozen: Option<Vec<(Record, Option<Revision>)>>,
     by: String,
     batch_revision: bool,
@@ -32,6 +33,7 @@ impl JsonSource {
             mode: job.mode,
             read: job.batch.read.max(1),
             frozen: None,
+            spool: None,
             by: job.input.by().to_owned(),
             batch_revision: job.input.batch_revision,
             revision: None,
@@ -145,18 +147,26 @@ impl Source for JsonSource {
         if self.batch_revision {
             self.revision = Some(next_batch_revision(prev)?);
         }
-        self.freeze()?;
-        if matches!(mode, Mode::Full) && self.batch_revision {
-            return Ok(Plan {
-                kind: if prev.is_none_or(|p| !p.snapshot_done) {
-                    BatchKind::Snapshot
-                } else {
-                    BatchKind::Delta
-                },
-                ..Default::default()
-            });
+        let mut h = None;
+        if matches!(mode, Mode::Full) {
+            let mut file = File::open(&self.path)
+                .with_context(|| format!("источник {}", self.path.display()))?;
+            let mut spool = tempfile::tempfile()?;
+            std::io::copy(&mut file, &mut spool)?;
+            spool.rewind()?;
+            if !self.batch_revision {
+                for line in BufReader::new(&spool).lines() {
+                    let line = line?;
+                    if !line.trim().is_empty() {
+                        let rec = Record::from_cursor_bytes(line.as_bytes(), &self.by, None)?;
+                        h = Some(Revision::max_of(h, rec.revision)?);
+                    }
+                }
+            }
+            self.spool = Some(spool);
+        } else {
+            self.freeze()?;
         }
-        let mut h: Option<Revision> = None;
         for (_, cursor) in self.rows() {
             h = Some(Revision::max_of(
                 h,
@@ -199,6 +209,35 @@ impl Source for JsonSource {
     }
 
     fn read(&mut self, plan: &Plan, sink: &mut dyn PageSink) -> Result<Bounds> {
+        if let Some(spool) = &mut self.spool {
+            spool.rewind()?;
+            let mut page = Vec::new();
+            let mut complete = true;
+            for line in BufReader::new(spool).lines() {
+                let line = line?;
+                if line.trim().is_empty() {
+                    continue;
+                }
+                page.push(Record::from_cursor_bytes(
+                    line.as_bytes(),
+                    &self.by,
+                    self.revision,
+                )?);
+                if page.len() == self.read && sink.page(std::mem::take(&mut page))? == Flow::Stop {
+                    complete = false;
+                    break;
+                }
+            }
+            if !page.is_empty() {
+                complete = sink.page(page)? == Flow::Continue
+            }
+            return Ok(Bounds {
+                b: plan.fresh.clone(),
+                h: plan.upper.clone(),
+                offsets: Default::default(),
+                complete,
+            });
+        }
         // Тот же срез, по которому вычислены границы.
         self.freeze()?;
         let read = self.read;
@@ -264,6 +303,8 @@ mod incremental_tests {
             input: InputOptions {
                 by: Some("seq".into()),
                 batch_revision: true,
+                keep_missing: false,
+                max_missing_percent: None,
             },
             mode: Mode::Incremental {
                 overlap: Overlap::Zero,
@@ -281,7 +322,6 @@ mod incremental_tests {
         let full_source = JsonSource::new(path.clone(), &full_job).unwrap();
         assert_eq!(full_source.window_scope(), WindowScope::All);
         let prev = Position {
-            snapshot_done: true,
             b: Some(Revision::Int(100)),
             h: Some(Revision::Int(100)),
             batch_revision: Some(1),
@@ -303,7 +343,6 @@ mod incremental_tests {
             batch_revision: Some(2),
             b: plan.fresh,
             h: plan.upper,
-            snapshot_done: true,
             cursor: source.cursor_state(),
             ..Default::default()
         };

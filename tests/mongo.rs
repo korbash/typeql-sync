@@ -161,7 +161,6 @@ fn at(b: Revision, h: Revision) -> Position {
     Position {
         b: Some(b),
         h: Some(h),
-        snapshot_done: true,
         ..Default::default()
     }
 }
@@ -209,7 +208,6 @@ fn scenario_full(client: &Client) -> Result<()> {
     ])?;
     let j = job(s.spec(), Mode::Full, 1000);
     let (plan, bounds, sink) = poll(&j, None)?;
-    assert_eq!(plan.kind, BatchKind::Snapshot);
     assert_eq!(plan.upper, Some(Revision::Int(100)));
     assert_eq!(bounds.b, Some(Revision::Int(100)));
     assert!(bounds.complete);
@@ -349,7 +347,7 @@ fn scenario_rows(client: &Client) -> Result<()> {
 
 /// Регрессия: смешанные шкалы `revision` отклоняются ДО фильтрации.
 /// Иначе `$lte` с границей-датой из-за порядка типов BSON молча отбросил бы
-/// все числовые ревизии — и в полном чтении, и в первом снимке.
+/// все числовые ревизии — и в полном чтении, и при первом инкрементальном опросе.
 fn scenario_mixed_scales(client: &Client) -> Result<()> {
     let s = Sandbox::new(client, "mixed_rev");
     s.fill(vec![

@@ -121,15 +121,17 @@ fn full_mode_keeps_upper_bound_monotonic() {
     let file = dir.path().join("src.jsonl");
     let tq = Local::open(&dir.path().join("state"), contracts()).expect("локальный TypeQL");
 
+    let mut filtered = job(&file, Mode::Full);
+    filtered.input.keep_missing = true;
     write_rows(&file, &[(1, 100), (2, 10)]);
-    let r1 = engine::run(&tq, &job(&file, Mode::Full)).expect("первый опрос");
+    let r1 = engine::run(&tq, &filtered).expect("первый опрос");
     assert_eq!(r1.stats.new, 2);
     assert_eq!(accepted(&r1).h, Some(Revision::Int(100)));
 
     // Строка с максимальной ревизией ушла из выборки: максимум опроса стал ниже
     // принятого. Исчезновение не удаляет состояние, а H назад не едет.
     write_rows(&file, &[(2, 10), (3, 20)]);
-    let r3 = engine::run(&tq, &job(&file, Mode::Full)).expect("второй опрос");
+    let r3 = engine::run(&tq, &filtered).expect("второй опрос");
     assert_eq!(r3.stats.new, 1, "новая пара (3, 20) должна быть принята");
     assert_eq!(r3.stats.repeated, 1);
     assert_eq!(accepted(&r3).h, Some(Revision::Int(100)));

@@ -200,7 +200,6 @@ end
 local STORE = {
     batch = "_batch",
     versions = "_versions",
-    initial_snapshot = "_initial_snapshot",
     to = "_to",
 }
 
@@ -218,9 +217,22 @@ end
 function builder:full(opts)
     local b = step(self, "full")
     once(b, "mode", "full")
-    opts = check_opts("full", opts, { revision = true })
+    opts = check_opts("full", opts, { revision = true, missing = true, max_missing_percent = true })
     b.mode = "full"
     b.batch_revision = check_revision(b, "full", opts.revision)
+    local limit = opts.max_missing_percent
+    if limit ~= nil then
+        if not b.batch_revision or not is_int(limit) or limit < 0 or limit > 100 then
+            error("full: max_missing_percent требует revision = 'batch' и целое число от 0 до 100", 2)
+        end
+        b.max_missing_percent = limit
+    end
+    if opts.missing ~= nil then
+        if b.batch_revision or opts.missing ~= "keep" then
+            error("full: missing = 'keep' допустимо только с готовой ревизией", 2)
+        end
+        b.keep_missing = true
+    end
     return b
 end
 
@@ -337,21 +349,6 @@ function builder:versions(opts)
         fail("versions: нужен хотя бы один из match и unknown (%s)", origin(b))
     end
     b._versions = { match = m, unknown = u }
-    return b
-end
-
--- Явное подтверждение начального снимка журнала (README §3).
-function builder:initial_snapshot(extra)
-    local b = step(self, "initial_snapshot")
-    if rawget(b, "source") ~= "kafka" then
-        fail("initial_snapshot: подтверждение начального снимка относится только "
-            .. "к Kafka (%s)", origin(b))
-    end
-    once(b, "initial_snapshot", "initial_snapshot")
-    if extra ~= nil then
-        fail("initial_snapshot: параметров нет (%s)", origin(b))
-    end
-    b._initial_snapshot = true
     return b
 end
 

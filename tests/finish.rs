@@ -9,7 +9,8 @@ const ENTRY: &str = "raw.T";
 struct State {
     events: Vec<String>,
     position: Option<Position>,
-    finish: Option<FinishRequest>,
+    finish: Option<PublishRequest>,
+    pending: Option<Pending>,
     writes: usize,
 }
 struct Fake {
@@ -17,8 +18,8 @@ struct Fake {
     branches: Vec<BranchSchema>,
     fail_write: Option<usize>,
     lost_response: bool,
-    finish_outcome: Option<Outcome>,
-    status_outcome: Option<Outcome>,
+    finish_outcome: Option<Publication>,
+    status_outcome: Option<Publication>,
 }
 impl Fake {
     fn new() -> Self {
@@ -38,22 +39,79 @@ impl Fake {
         }
     }
 }
-impl Typeql for Fake {
-    fn overlap(&self, _: &OverlapRequest) -> Result<Window> {
-        Ok(Window {
-            entry: ENTRY.into(),
-            generation: 0,
-            position: self.state.lock().unwrap().position.clone(),
-            pairs: Default::default(),
-            complete: true,
-            branches: self.branches.clone(),
-            pending: None,
+impl Backend for Fake {
+    fn input(&self) -> &dyn InputStore {
+        self
+    }
+    fn checkpoints(&self) -> &dyn CheckpointStore {
+        self
+    }
+    fn publisher(&self) -> &dyn Publisher {
+        self
+    }
+}
+impl CheckpointStore for Fake {
+    fn lock(&self, _: &str) -> Result<Box<dyn Send>> {
+        Ok(Box::new(()))
+    }
+    fn read(&self, _: &str, _: u64) -> Result<Checkpoint> {
+        let s = self.state.lock().unwrap();
+        Ok(Checkpoint {
+            position: s.position.clone(),
+            pending: s.pending.clone(),
         })
     }
-    fn prepare(&self, _: &PrepareRequest) -> Result<Prepared> {
+    fn save(&self, _: &str, _: u64, cp: &Checkpoint) -> Result<()> {
+        let mut s = self.state.lock().unwrap();
+        s.position = cp.position.clone();
+        s.pending = cp.pending.clone();
+        Ok(())
+    }
+}
+impl InputStore for Fake {
+    fn stage(
+        &self,
+        job: &Job,
+        p: &Prepared,
+        _: HistoryQuery<'_>,
+    ) -> Result<Option<Box<dyn typeql_sync::stage::Stage + '_>>> {
+        if matches!(job.mode, Mode::Full) {
+            Ok(Some(Box::new(typeql_sync::stage::SqliteStage::empty(
+                p, None, &job.input,
+            )?)))
+        } else {
+            Ok(None)
+        }
+    }
+    fn generation(&self, _: &str) -> Result<u64> {
+        Ok(0)
+    }
+    fn history(&self, _: &str, _: u64, _: HistoryQuery<'_>) -> Result<Window> {
+        Ok(Window {
+            generation: 0,
+            batches: self
+                .state
+                .lock()
+                .unwrap()
+                .position
+                .as_ref()
+                .map_or(0, |p| p.batches),
+            pairs: Default::default(),
+            max_revision: None,
+            branches: self.branches.clone(),
+        })
+    }
+    fn states(
+        &self,
+        _: &str,
+        _: &[Id],
+    ) -> Result<std::collections::HashMap<Id, Option<LogicalState>>> {
+        unreachable!()
+    }
+    fn begin(&self, r: &PrepareRequest) -> Result<Prepared> {
         Ok(Prepared {
             attempt_id: "attempt".into(),
-            batch_id: "1".into(),
+            batch_id: r.batch_id.to_string(),
             root: Default::default(),
             formats: self.branches.clone(),
         })
@@ -68,27 +126,6 @@ impl Typeql for Fake {
         }
         Ok(())
     }
-    fn finish(&self, req: &FinishRequest) -> Result<Outcome> {
-        let mut s = self.state.lock().unwrap();
-        s.events.push("finish".into());
-        s.position = Some(req.position.clone());
-        s.finish = Some(req.clone());
-        if self.lost_response {
-            bail!("response lost");
-        }
-        Ok(self
-            .finish_outcome
-            .clone()
-            .unwrap_or_else(|| Outcome::Accepted(req.position.clone())))
-    }
-    fn status(&self, id: &str) -> Result<Outcome> {
-        let mut s = self.state.lock().unwrap();
-        s.events.push(format!("status:{id}"));
-        Ok(self
-            .status_outcome
-            .clone()
-            .unwrap_or_else(|| Outcome::Accepted(s.position.clone().unwrap())))
-    }
     fn abort(&self, _: &str) -> Result<()> {
         self.state.lock().unwrap().events.push("abort".into());
         Ok(())
@@ -99,6 +136,46 @@ impl Typeql for Fake {
         ))
     }
 }
+fn published(req: &PublishRequest) -> Publication {
+    use typeql_sync::protocol::Receipt;
+    Publication::Published(Receipt {
+        status: "published".into(),
+        source: ENTRY.into(),
+        generation: "0".into(),
+        batch_id: req.manifest.batch_id,
+        breaking: false,
+        published_at: "now".into(),
+        rows: req.parts.iter().map(|p| p.rows as u64).sum(),
+        content_hash: typeql_sync::protocol::batch_hash(&req.parts),
+    })
+}
+impl Publisher for Fake {
+    fn post(&self, req: &PublishRequest) -> Result<Publication> {
+        let mut s = self.state.lock().unwrap();
+        s.events.push("finish".into());
+        if let Some(first) = &s.finish {
+            assert_eq!(first, req);
+        }
+        let first = s.finish.is_none();
+        s.finish = Some(req.clone());
+        if first && self.lost_response {
+            bail!("response lost")
+        }
+        Ok(self
+            .finish_outcome
+            .clone()
+            .unwrap_or_else(|| published(req)))
+    }
+    fn poll(&self, req: &PublishRequest, id: &str) -> Result<Publication> {
+        let mut s = self.state.lock().unwrap();
+        s.events.push(format!("status:{id}"));
+        Ok(self
+            .status_outcome
+            .clone()
+            .unwrap_or_else(|| published(req)))
+    }
+}
+
 struct Dest<'a> {
     fake: &'a Fake,
     fail: bool,
@@ -120,7 +197,7 @@ fn job(path: &Path, write: usize) -> Job {
     Job {
         entry: ENTRY.into(),
         source: SourceSpec::Json { path: path.into() },
-        mode: Mode::Full,
+        mode: Mode::default(),
         input: Default::default(),
         batch: Batch {
             read: if write == 100_000 { 1000 } else { 1 },
@@ -205,14 +282,11 @@ fn rejected_last_page_and_lost_finish_response() {
     f.lost_response = true;
     let r = run_rows("{\"id\":1,\"revision\":1,\"amount\":1}\n", &f, 10, false).unwrap();
     assert!(matches!(r.outcome, Outcome::Accepted(_)));
-    assert_eq!(
-        events(&f),
-        ["write:1:1", "dest:1:1", "finish", "status:attempt"]
-    );
+    assert_eq!(events(&f), ["write:1:1", "dest:1:1", "finish", "finish"]);
 }
 
 #[test]
-fn empty_snapshot_then_empty_delta() {
+fn empty_initial_delta_then_skip_empty_poll() {
     let f = Fake::new();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("empty");
@@ -227,8 +301,7 @@ fn empty_snapshot_then_empty_delta() {
     {
         let s = f.state.lock().unwrap();
         let fin = s.finish.as_ref().unwrap();
-        assert_eq!(fin.kind, BatchKind::Snapshot);
-        assert_eq!(fin.parts.len(), 2);
+        assert_eq!(fin.parts.len(), 1);
         assert!(fin.parts.iter().all(|p| p.rows == 0 && p.blocks == 0));
     }
     let second = engine::run_with_destination(&f, &j, &d, "test").unwrap();
@@ -287,7 +360,6 @@ fn six_blocks_two_branches_and_failed_final_remainder_preserves_position() {
     std::fs::write(&path, rows).unwrap();
     let j = job(&path, 2);
     let old = Position {
-        snapshot_done: true,
         batches: 4,
         binding: format!("{} + embedded:test", j.binding()),
         ..Default::default()
@@ -355,7 +427,7 @@ fn six_blocks_two_branches_and_failed_final_remainder_preserves_position() {
             .collect::<Vec<_>>(),
         vec![(1, 6, 3), (2, 5, 3)]
     );
-    assert_eq!(fin.position.batches, 5);
+    assert_eq!(fin.manifest.batch_id, 5);
     match &report.outcome {
         Outcome::Accepted(p) => assert_eq!(p.batches, 5),
         other => panic!("ожидался приём, получено {other:?}"),
@@ -365,37 +437,50 @@ fn six_blocks_two_branches_and_failed_final_remainder_preserves_position() {
 
 #[test]
 fn foreign_attempt_outcomes_are_rejected_without_polling_foreign_id() {
-    for foreign in [
-        Outcome::Checking {
-            attempt_id: "foreign".into(),
-        },
-        Outcome::Rejected {
-            attempt_id: "foreign".into(),
-            reason: "no".into(),
-        },
-    ] {
-        let rows = "{\"id\":1,\"revision\":1,\"amount\":1}\n";
+    use typeql_sync::protocol::Receipt;
+    let rows = "{\"id\":1,\"revision\":1,\"amount\":1}\n";
+    for field in ["batch_id", "content_hash", "rows", "generation"] {
         let mut f = Fake::new();
-        f.finish_outcome = Some(foreign.clone());
-        assert!(run_rows(rows, &f, 10, false).is_err());
+        f.finish_outcome = Some(Publication::Published(Receipt {
+            status: "published".into(),
+            source: ENTRY.into(),
+            generation: if field == "generation" {
+                "foreign"
+            } else {
+                "0"
+            }
+            .into(),
+            batch_id: if field == "batch_id" { 2 } else { 1 },
+            breaking: false,
+            published_at: "now".into(),
+            rows: if field == "rows" { 2 } else { 1 },
+            content_hash: "0".repeat(64),
+        }));
+        let error = run_rows(rows, &f, 10, false).unwrap_err();
+        assert!(format!("{error:#}").contains(field));
+        assert!(f.state.lock().unwrap().position.is_none());
         assert_eq!(events(&f), ["write:1:1", "dest:1:1", "finish"]);
-
-        let mut f = Fake::new();
-        f.lost_response = true;
-        f.status_outcome = Some(foreign);
-        assert!(run_rows(rows, &f, 10, false).is_err());
-        assert_eq!(
-            events(&f),
-            ["write:1:1", "dest:1:1", "finish", "status:attempt"]
-        );
     }
+    let mut f = Fake::new();
+    f.finish_outcome = Some(Publication::Checking {
+        operation_id: "attempt".into(),
+    });
+    f.status_outcome = Some(Publication::Checking {
+        operation_id: "foreign".into(),
+    });
+    assert!(run_rows(rows, &f, 10, false).is_err());
+    assert_eq!(
+        events(&f),
+        ["write:1:1", "dest:1:1", "finish", "status:attempt"]
+    );
+    assert!(f.state.lock().unwrap().position.is_none());
 }
 
 #[test]
 fn checking_polls_original_attempt_id() {
     let mut f = Fake::new();
-    f.finish_outcome = Some(Outcome::Checking {
-        attempt_id: "attempt".into(),
+    f.finish_outcome = Some(Publication::Checking {
+        operation_id: "attempt".into(),
     });
     let report = run_rows("{\"id\":1,\"revision\":1,\"amount\":1}\n", &f, 10, false).unwrap();
     assert!(matches!(report.outcome, Outcome::Accepted(_)));
@@ -430,6 +515,7 @@ fn connector_read_failure_after_written_pages_never_finishes() {
         return;
     }
     let mut j = job(Path::new("unused"), 2);
+    j.mode = Mode::Full;
     j.source = SourceSpec::Connector {
         conn: "finish_test".into(),
         script: r#"return { ["raw.T"] = sync.connector("finish_test", function(api)
@@ -443,7 +529,6 @@ fn connector_read_failure_after_written_pages_never_finishes() {
     };
     let f = Fake::new();
     let old = Position {
-        snapshot_done: true,
         batches: 4,
         binding: format!("{} + embedded:test", j.binding()),
         ..Default::default()
@@ -457,8 +542,84 @@ fn connector_read_failure_after_written_pages_never_finishes() {
     assert!(format!("{err:#}").contains("page failure"), "{err:#}");
     let s = f.state.lock().unwrap();
     assert_eq!(s.position.as_ref(), Some(&old));
-    assert_eq!(
-        s.events,
-        ["write:1:2", "dest:1:2", "write:1:2", "dest:1:2", "abort"]
-    );
+    assert_eq!(s.events, ["abort"]);
+}
+
+#[test]
+fn file_checkpoint_precedes_post_and_restart_needs_no_source() {
+    struct Boundary {
+        input: Fake,
+        store: typeql_sync::local::FileCheckpointStore,
+        offline: bool,
+    }
+    impl Backend for Boundary {
+        fn input(&self) -> &dyn InputStore {
+            &self.input
+        }
+        fn checkpoints(&self) -> &dyn CheckpointStore {
+            &self.store
+        }
+        fn publisher(&self) -> &dyn Publisher {
+            self
+        }
+    }
+    impl Publisher for Boundary {
+        fn post(&self, r: &PublishRequest) -> Result<Publication> {
+            let cp = self.store.read(ENTRY, 0)?;
+            assert!(cp.position.is_none());
+            let Some(Pending::Frozen(f)) = cp.pending else {
+                panic!("POST без файла Frozen")
+            };
+            assert_eq!(f.request, *r);
+            assert!(f.operation_id.is_none());
+            if self.offline {
+                bail!("сбой до передачи POST")
+            }
+            Ok(published(r))
+        }
+        fn poll(&self, _: &PublishRequest, _: &str) -> Result<Publication> {
+            unreachable!()
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rows");
+    std::fs::write(&path, r#"{"id":1,"revision":1,"amount":1}"#).unwrap();
+    let make = |offline| Boundary {
+        input: Fake::new(),
+        store: typeql_sync::local::FileCheckpointStore::new(dir.path()),
+        offline,
+    };
+    engine::run(&make(true), &job(&path, 10)).unwrap_err();
+    std::fs::remove_file(&path).unwrap();
+    let fresh = make(false);
+    engine::run(&fresh, &job(&path, 10)).unwrap();
+    let cp = fresh.store.read(ENTRY, 0).unwrap();
+    assert!(cp.pending.is_none());
+    assert_eq!(cp.position.unwrap().receipt.unwrap().published_at, "now");
+    assert_eq!(fresh.input.state.lock().unwrap().writes, 0);
+}
+
+#[test]
+fn duplicate_in_checked_area_is_never_blame_on_configuration() {
+    let mut f = Fake::new();
+    f.finish_outcome = Some(Publication::Refused(Refusal::Duplicate(Pair::new(
+        Id::Int(1),
+        Revision::Int(10),
+    ))));
+    for _ in 0..2 {
+        let error = run_rows("{\"id\":1,\"revision\":10,\"amount\":2}", &f, 10, false).unwrap_err();
+        assert!(error.is::<CheckedDuplicate>(), "{error:#}");
+        assert!(!error.is::<GuaranteeViolation>());
+    }
+    assert!(f.state.lock().unwrap().position.is_none());
+    let coverage = Coverage::Between {
+        lower: Some(Revision::Int(5)),
+        upper: Revision::Int(10),
+    };
+    for x in [4, 5, 8, 10, 11] {
+        assert_eq!(
+            coverage.contains(&Revision::Int(x)).unwrap(),
+            (5..=10).contains(&x)
+        );
+    }
 }

@@ -533,7 +533,7 @@ pub fn check_part(
 // Физическая раскладка
 // ---------------------------------------------------------------------------
 
-fn field_sql(ty: FieldType, profile: Profile) -> Result<&'static str> {
+pub(crate) fn field_sql(ty: FieldType, profile: Profile) -> Result<&'static str> {
     Ok(match (profile, ty) {
         (Profile::Snowflake, FieldType::Int) => "NUMBER(38,0)",
         (Profile::Snowflake, FieldType::Bool) => "BOOLEAN",
@@ -1032,7 +1032,7 @@ mod tests {
             part_content_hash(&s, std::slice::from_ref(&empty_block)).unwrap(),
             EMPTY_PART
         );
-        // Пустая часть снимка: ни одного блока, но часть объявлена.
+        // Пустая часть дельты: ни одного блока, но часть объявлена.
         let summary = part_summary(&s, &[]).unwrap();
         assert_eq!((summary.blocks, summary.rows), (0, 0));
         assert_eq!(summary.content_hash, EMPTY_PART);

@@ -17,6 +17,6 @@ return {
         :incremental { overlap = sync.seconds(2) }
         :batch { read = 1000, write = 100000 },
 
-    -- Небольшой справочник проще перечитывать целиком.
+    -- Один документ на ID. Удаление приходит явно с новой ревизией.
     ["raw.COUNTRIES"] = shop:collection("shop", "countries"):full(),
 }

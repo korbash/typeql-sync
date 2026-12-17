@@ -1,53 +1,32 @@
--- Выделенная staging-таблица черновика поставки TypeQL Sync (Snowflake).
--- Это НЕ таблица истории TypeQL: одна строка на одну физическую строку блока.
--- Имена колонок в кавычках и нижнем регистре — ровно как их пишет загрузчик.
-
-CREATE TABLE IF NOT EXISTS STAGING.BLOCKS
-(
-    "entry"          VARCHAR,
-    "generation"     NUMBER,
-    "attempt_id"     VARCHAR,
-    "version"        NUMBER,
-    "schema_version" NUMBER,
-    "part_table"     VARCHAR,
-    "block_seq"      NUMBER,
-    "row_no"         NUMBER,
-    "_batch_id"      VARCHAR,
-    -- JSON-литералы с типом: 7 и "7" различимы.
-    "id"             VARCHAR,
-    "revision"       VARCHAR,
-    -- Объект JSON с физическими именами колонок ветви, NULL сохраняются.
-    "row_json"       VARCHAR
+-- Владелец заранее создаёт отдельную таблицу загрузчика.
+-- Имена без кавычек, таблица доступна между сессиями SQL API.
+-- Загрузчик переносит дельту через INSERT … SELECT в таблицы своего входа.
+-- Права роли загрузчика для этого входа и его staging-таблицы.
+-- GRANT USAGE ON WAREHOUSE <warehouse> TO ROLE <role>
+-- GRANT USAGE ON DATABASE <database> TO ROLE <role>
+-- GRANT USAGE ON SCHEMA <schema> TO ROLE <role>  (для каждой схемы)
+-- GRANT SELECT ON TABLE <registry> TO ROLE <role>  (BATCHES и SCHEMAS или их представления)
+-- GRANT SELECT ON TABLE <input> TO ROLE <role>  (все раскладки своего входа)
+-- GRANT INSERT ON TABLE <input> TO ROLE <role>  (текущие раскладки своего входа)
+-- GRANT SELECT, INSERT, DELETE ON TABLE STAGING.BLOCKS TO ROLE <role>
+-- C — кандидаты, A — после сверки, L — последние состояния,
+-- S — типизированный срез, D — дельта, E — защита пустой публикации.
+-- Не удалять брошенные попытки по возрасту, особенно E.
+CREATE TABLE IF NOT EXISTS STAGING.BLOCKS (
+    entry VARCHAR NOT NULL,
+    generation NUMBER(38,0) NOT NULL,
+    attempt_id VARCHAR NOT NULL,
+    phase VARCHAR NOT NULL,
+    seq NUMBER(38,0) NOT NULL,
+    k VARCHAR NOT NULL,        -- JSON-литерал id
+    r VARCHAR NOT NULL,        -- целое или время UTC до наносекунд
+    v NUMBER(38,0),            -- NULL для уже принятой пары
+    sv NUMBER(38,0),
+    p VARCHAR                  -- данные фазы, в S и D ячейки и строка для хеша
 );
 
--- Как пишет загрузчик (SQL API v2, данные — один TEXT binding без интерполяции):
---   INSERT INTO STAGING.BLOCKS ("entry", ...)
---   SELECT f.value:"entry"::VARCHAR, ... f.value:"generation"::NUMBER, ...
---   FROM TABLE(FLATTEN(INPUT=>PARSE_JSON(?))) f;
-
--- Выборка одной попытки.
-SELECT "entry", "version", "part_table", "block_seq", "row_no",
-       "id", "revision", "row_json"
+-- Проверка состава одной попытки до её очистки.
+SELECT phase, v, sv, COUNT(*), COUNT(DISTINCT seq)
 FROM STAGING.BLOCKS
-WHERE "attempt_id" = ?
-ORDER BY "version", "block_seq", "row_no";
-
--- Состав попытки по ветвям.
-SELECT "version", "schema_version", "part_table",
-       COUNT(*) AS ROWS_, COUNT(DISTINCT "block_seq") AS BLOCKS_
-FROM STAGING.BLOCKS
-WHERE "attempt_id" = ?
-GROUP BY "version", "schema_version", "part_table"
-ORDER BY "version";
-
--- Непрерывность row_no внутри блока: без пропусков, без повторов, с нуля
--- (ожидается пусто).
-SELECT "version", "block_seq",
-       COUNT(*) AS ROWS_, COUNT(DISTINCT "row_no") AS DISTINCT_ROWS_,
-       MIN("row_no") AS LO_, MAX("row_no") AS HI_
-FROM STAGING.BLOCKS
-WHERE "attempt_id" = ?
-GROUP BY "version", "block_seq"
-HAVING COUNT(DISTINCT "row_no") <> COUNT(*)
-    OR MIN("row_no") <> 0
-    OR MAX("row_no") + 1 <> COUNT(*);
+WHERE entry = ? AND generation = ? AND attempt_id = ?
+GROUP BY phase, v, sv;

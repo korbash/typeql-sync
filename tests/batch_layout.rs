@@ -49,6 +49,8 @@ fn job(path: &std::path::Path) -> Job {
         input: InputOptions {
             by: None,
             batch_revision: true,
+            keep_missing: false,
+            max_missing_percent: Some(50),
         },
         mode: Mode::Full,
         batch: Batch {
@@ -80,7 +82,7 @@ fn layout_change_keeps_revision_and_content_change_advances_it() {
     let data = dir.path().join("prices.jsonl");
     let state = dir.path().join("state");
 
-    // 1. Начальный снимок в раскладке 1. Одна общая ревизия R = 1.
+    // 1. Первая дельта в раскладке 1. Одна общая ревизия R = 1.
     let first = poll(
         &data,
         &state,
@@ -171,4 +173,45 @@ fn layout_change_keeps_revision_and_content_change_advances_it() {
     let after = local::position(&state, ENTRY).expect("позиция").unwrap();
     assert_eq!(after.batch_revision, Some(2));
     assert_eq!(after.batches, 2);
+}
+
+#[test]
+fn shared_snapshot_sql_normalized_cells_and_return() {
+    fn layout(v: i64) -> Contracts {
+        let price = if v == 1 {
+            json!({"name":"price","type":"decimal"})
+        } else {
+            json!({"name":"amount","type":"decimal","aliases":["price"]})
+        };
+        serde_json::from_value(json!({"entries":{ENTRY:{"branches":[
+           {"version":0,"schema_version":3,"table":"DEL","fields":[]},
+           {"version":1,"schema_version":v,"table":format!("PRICES_{v}"),"fields":[price,
+             {"name":"ts","type":"timestamp"},{"name":"note","type":"text","nullable":true},
+             {"name":"active","type":"bool"},{"name":"payload","type":"json"}]}
+        ]}}}))
+        .unwrap()
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let state = dir.path().join("state");
+    let original = [
+        r#"{"id":1,"price":"150.00","ts":"2026-01-01T00:00:00Z","note":null,"active":true,"payload":{"a":1,"b":2}}"#,
+        r#"{"id":2,"price":"-0","ts":"2026-01-01T00:00:00Z","note":"abc","active":false,"payload":[]}"#,
+    ];
+    let current = [
+        r#"{"id":1,"amount":1.5e2,"ts":"2026-01-01T02:00:00+02:00","note":null,"active":true,"payload":{"b":2,"a":1}}"#,
+        r#"{"id":2,"amount":"0.00","ts":"2026-01-01T00:00:00Z","note":"abc","active":false,"payload":[]}"#,
+    ];
+    assert_eq!(poll(&data, &state, layout(1), &original).stats.new, 2);
+    assert!(poll(&data, &state, layout(2), &current).skipped);
+    assert_eq!(poll(&data, &state, layout(2), &current[..1]).stats.new, 1);
+    assert_eq!(
+        local::accepted_rows(&state, ENTRY, 0).unwrap()[0].id,
+        Id::Int(2)
+    );
+    assert_eq!(poll(&data, &state, layout(2), &current).stats.new, 1);
+    assert_eq!(
+        local::accepted_rows(&state, ENTRY, 1).unwrap()[2].revision,
+        Revision::Int(3)
+    );
 }

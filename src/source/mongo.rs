@@ -301,7 +301,7 @@ impl MongoSource {
         let mut rec =
             Record::from_json(Value::Object(keys)).map_err(|e| anyhow!("{}: {e}", self.label))?;
         let pair = rec.pair();
-        if sink.known(&pair) || !local.insert(pair) {
+        if sink.known(&pair) || (!sink.full() && !local.insert(pair)) {
             return Ok(rec);
         }
         // Новая пара: только теперь разбираем полезные поля.

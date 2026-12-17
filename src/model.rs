@@ -26,11 +26,17 @@ pub const DELETED_VERSION: i64 = 0;
 // ---------------------------------------------------------------------------
 
 /// Ключ состояния. Целое или текст, без потери типа.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
 #[serde(untagged)]
 pub enum Id {
     Int(i64),
     Text(String),
+}
+
+impl<'de> Deserialize<'de> for Id {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        Self::parse(&Value::deserialize(d)?).map_err(serde::de::Error::custom)
+    }
 }
 
 impl Id {
@@ -83,11 +89,17 @@ fn rfc3339_exact(s: &str) -> Result<DateTime<Utc>> {
 }
 
 /// Курсор истории. Целое или время с точностью наносекунд. Шкалы не смешиваются.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
 #[serde(untagged)]
 pub enum Revision {
     Int(i64),
     Time(DateTime<Utc>),
+}
+
+impl<'de> Deserialize<'de> for Revision {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        Self::parse(&Value::deserialize(d)?).map_err(serde::de::Error::custom)
+    }
 }
 
 impl Revision {
@@ -227,7 +239,7 @@ pub type PairSet = HashSet<Pair>;
 /// известную пару пропускаем до разбора нагрузки. Технические метки
 /// `_version` и `_deleted` остаются в `fields`, пока движок не вызовет
 /// [`Record::take_labels`] — и делает он это только для новой пары.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Record {
     pub id: Id,
     pub revision: Revision,
@@ -492,7 +504,7 @@ impl BranchSchema {
 }
 
 /// Типизированное логическое состояние без параметров физической раскладки.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct LogicalState {
     version: i64,
     fields: BTreeMap<String, (FieldType, Value)>,
@@ -594,6 +606,7 @@ fn normalize_logical(ty: FieldType, value: &Value) -> Result<Value> {
                 format!("{:016x}", n.to_bits())
             }))
         }
+        FieldType::Json => Ok(Value::String(crate::physical::json_text(value))),
         _ => Ok(value.clone()),
     }
 }
@@ -607,7 +620,13 @@ pub struct Contracts {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct EntryContract {
-    /// Поколение входа. Смена поколения требует нового начального снимка.
+    /// Владелец подтверждает отсутствие истории прежних поколений семьи.
+    #[serde(default)]
+    pub first_generation: Option<bool>,
+    /// Непрозрачный идентификатор от владельца области, обязателен для HTTP.
+    #[serde(default)]
+    pub publication_generation: Option<String>,
+    /// Поколение входа. Для каждого поколения своя история и позиция.
     #[serde(default)]
     pub generation: u64,
     #[serde(default)]
@@ -738,8 +757,6 @@ pub enum SourceSpec {
     Kafka {
         conn: String,
         topic: String,
-        /// Явное подтверждение, что начало доступного диапазона — полный снимок.
-        initial_snapshot: bool,
     },
     Mongo {
         conn: String,
@@ -805,13 +822,29 @@ pub struct InputOptions {
     pub by: Option<String>,
     #[serde(default)]
     pub batch_revision: bool,
+    #[serde(default)]
+    pub keep_missing: bool,
+    /// Доля живых ключей, для которых full может вывести Deleted по отсутствию.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_missing_percent: Option<u8>,
 }
 
 impl InputOptions {
+    pub fn missing_limit(&self) -> u8 {
+        self.max_missing_percent.unwrap_or(10)
+    }
     pub fn by(&self) -> &str {
         self.by.as_deref().unwrap_or(F_REVISION)
     }
     pub fn validate(&self, source: &SourceSpec, mode: &Mode) -> Result<()> {
+        if let Some(percent) = self.max_missing_percent
+            && (!matches!(mode, Mode::Full) || !self.batch_revision || percent > 100)
+        {
+            bail!("max_missing_percent требует full с revision = batch и целое число от 0 до 100")
+        }
+        if self.keep_missing && (!matches!(mode, Mode::Full) || self.batch_revision) {
+            bail!("missing = keep доступно только при full с готовой ревизией");
+        }
         let supported = matches!(
             source,
             SourceSpec::Json { .. } | SourceSpec::PgTable { .. } | SourceSpec::PgQuery { .. }
@@ -866,7 +899,7 @@ impl Job {
     /// Привязка принятой позиции: к чему именно она относится. Только
     /// конфигурация охвата — коннектор, имя подключения, объект и режим опроса.
     /// Данных, строк подключения и секретов здесь нет. `batch`, `versions`
-    /// и `initial_snapshot` на смысл позиции не влияют и не входят в привязку.
+    /// на смысл позиции не влияют и не входят в привязку.
     pub fn binding(&self) -> String {
         let (kind, conn, object) = match &self.source {
             SourceSpec::Json { path } => ("json", String::new(), path.display().to_string()),
@@ -922,6 +955,8 @@ impl Job {
             tuple.push(Value::String(self.input.by().into()));
             tuple.push(Value::Bool(self.input.batch_revision));
         }
+        // missing = keep меняет только реакцию на отсутствие в полном срезе.
+        // После остановки пользователь может уточнить гарантию без сброса позиции.
         Value::Array(tuple).to_string()
     }
 }
@@ -944,15 +979,6 @@ impl Config {
 // ---------------------------------------------------------------------------
 // Позиция, поставка и физические части
 // ---------------------------------------------------------------------------
-
-/// Вид поставки. Первая поставка поколения — всегда `Snapshot`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum BatchKind {
-    Snapshot,
-    #[default]
-    Delta,
-}
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct CursorState {
@@ -985,9 +1011,18 @@ pub fn next_batch_revision(prev: Option<&Position>) -> Result<i64> {
     }
 }
 
-/// Принятая позиция входа. Сохраняется только стороной TypeQL и только при приёме.
+/// Принятая позиция входа. Загрузчик фиксирует её после сверки квитанции.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Position {
+    /// При восстановлении только из префикса квитанции у загрузчика нет.
+    #[serde(default)]
+    pub receipt: Option<Box<crate::protocol::Receipt>>,
+    /// История выше максимума доступного среза. Для проверки отката
+    /// источника используем именно наблюдение, пока тот не догонит H.
+    #[serde(default)]
+    pub recovery_high: Option<Box<RecoveryHigh>>,
+    #[serde(default)]
+    pub publication_generation: Option<String>,
     #[serde(default)]
     pub cursor: CursorState,
     #[serde(default)]
@@ -1004,13 +1039,15 @@ pub struct Position {
     /// Номер принятой поставки в серии.
     #[serde(default)]
     pub batches: u64,
-    /// Начальный полный снимок поколения уже принят.
-    #[serde(default)]
-    pub snapshot_done: bool,
     /// К чему относится позиция: [`Job::binding`]. Пустая строка — позиция
     /// сохранена до появления привязки и принимается как есть один раз.
     #[serde(default)]
     pub binding: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RecoveryHigh {
+    pub source: Option<Revision>,
 }
 
 /// Физическая строка протокола TypeQL: технические поля + id + revision + нагрузка.
@@ -1025,7 +1062,7 @@ pub struct PhysicalRow {
 
 /// Один записанный блок части. Блок — единица записи черновика, а не единица
 /// протокола: его `content_hash` проверяет только целостность передачи этого
-/// блока. `content_hash` всей части считается по всем её строкам при `finish`.
+/// блока. `content_hash` всей части считается по всем её строкам при публикации.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PartBlock {
     pub version: i64,
@@ -1053,7 +1090,7 @@ impl PartBlock {
     }
 }
 
-/// Сведения об одной физической части для `finish`. Одна часть на ветвь в поставке.
+/// Сведения об одной физической части для публикации. Одна часть на ветвь в поставке.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PartSummary {
     pub version: i64,
@@ -1067,8 +1104,7 @@ pub struct PartSummary {
 }
 
 // ---------------------------------------------------------------------------
-// Интерфейс сервиса TypeQL
-// ---------------------------------------------------------------------------
+// Доступ к истории и черновикам
 
 /// Какую часть принятой истории нужно вернуть в окне.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1080,54 +1116,41 @@ pub enum WindowScope {
     /// ограничение истории по `revision BETWEEN B AND H` ошибочно — нужен
     /// `All` или проверка пар по ключам.
     FromB,
-    /// Все принятые пары по всем ветвям (полное чтение, Kafka, начальный снимок).
+    /// Все принятые пары по всем ветвям (полное чтение, Kafka, восстановление).
     All,
 }
 
+/// Хранилищу нужны только границы диапазона ревизий, без позиции загрузчика.
+#[derive(Clone, Copy, Debug)]
+pub enum HistoryQuery<'a> {
+    /// Только реестр. Для полного среза с готовой ревизией пары читает staging.
+    Prefix,
+    AllPairs,
+    Between {
+        lower: Option<&'a Revision>,
+        upper: &'a Revision,
+    },
+    /// Синтетическая ревизия. Сами состояния читаются отдельно по ключам.
+    MaxRevision,
+    /// Обычный инкремент batch. Последняя непустая поставка задаёт общую R.
+    BatchTail,
+}
+
 #[derive(Clone, Debug)]
-pub struct OverlapRequest {
-    pub entry: String,
-    /// `None` — текущее поколение входа по контракту TypeQL. Явное значение
-    /// запрашивает конкретное поколение. Позиция чужого поколения не
-    /// переиспользуется: у каждого поколения своя принятая позиция.
-    pub generation: Option<u64>,
-    pub scope: WindowScope,
-}
-
-/// Незавершённая попытка предыдущего запуска.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PendingAttempt {
-    pub attempt_id: String,
-    /// Манифест уже опубликован: исход определяется только через `status`.
-    pub published: bool,
-}
-
-/// Ответ `overlap`.
-#[derive(Debug)]
 pub struct Window {
-    pub entry: String,
     pub generation: u64,
-    /// Отсутствует у нового входа.
-    pub position: Option<Position>,
-    /// Принятые пары по всем ветвям, включая Deleted и заменённые ревизии.
-    pub pairs: PairSet,
-    /// Срез дочитан до конца. `false` означает, что считать отсутствующие пары
-    /// новыми нельзя и вход надо остановить. Полнота набора пар обязательна
-    /// именно для готовой ревизии поставщика: по ним пропускают известные пары
-    /// без разбора нагрузки. В режиме генерации ревизии одних пар недостаточно,
-    /// там решают последние состояния из `Typeql::latest`.
-    pub complete: bool,
     pub branches: Vec<BranchSchema>,
-    pub pending: Option<PendingAttempt>,
+    pub batches: u64,
+    pub pairs: PairSet,
+    pub max_revision: Option<Revision>,
 }
 
 #[derive(Clone, Debug)]
 pub struct PrepareRequest {
     pub entry: String,
     pub generation: u64,
-    /// Ожидаемая принятая позиция. Несовпадение — отказ (один писатель).
-    pub expected: Option<Position>,
-    /// Ветви, в которые пойдёт запись. На всю попытку закрепляется один формат на ветвь.
+    pub batch_id: u64,
+    pub batch_revision: Option<i64>,
     pub branches: Vec<i64>,
 }
 
@@ -1142,15 +1165,192 @@ pub struct Prepared {
     pub formats: Vec<BranchSchema>,
 }
 
-#[derive(Clone, Debug)]
-pub struct FinishRequest {
+/// Контекст публикации. В HTTP-тело попадает только manifest.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublishRequest {
     pub attempt_id: String,
-    pub kind: BatchKind,
-    /// Полный состав подготовленных частей.
+    pub manifest: crate::protocol::Manifest,
     pub parts: Vec<PartSummary>,
-    /// Предлагаемая позиция. Сохраняется только при подтверждённом приёме.
-    pub position: Position,
 }
+
+impl PublishRequest {
+    pub fn new(
+        entry: &str,
+        generation: impl ToString,
+        batch_id: u64,
+        attempt_id: String,
+        parts: Vec<PartSummary>,
+    ) -> Result<Self> {
+        let manifest = crate::protocol::Manifest {
+            source: entry.into(),
+            generation: generation.to_string(),
+            batch_id: batch_id.try_into()?,
+            breaking: false,
+            parts: parts
+                .iter()
+                .map(|p| {
+                    Ok(crate::protocol::Part {
+                        version: p.version,
+                        schema_version: p.schema_version,
+                        expected_rows: p.rows.try_into()?,
+                    })
+                })
+                .collect::<Result<_>>()?,
+        };
+        crate::protocol::check_manifest(&manifest)?;
+        Ok(Self {
+            attempt_id,
+            manifest,
+            parts,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Refusal {
+    Conflict(String),
+    Rejected(String),
+    Duplicate(Pair),
+    ConfirmedDuplicates(Vec<Pair>),
+    /// Внутри одной поставки окно истории значения не имеет.
+    RepeatedInBatch(Pair),
+    /// В 422 указаны эти пары. Причина ещё не установлена.
+    Violations(Vec<Pair>),
+}
+
+#[derive(Clone, Debug)]
+pub enum Publication {
+    Published(crate::protocol::Receipt),
+    Checking { operation_id: String },
+    Refused(Refusal),
+    OperationMissing,
+}
+
+/// Таймаут именно отправленного оператора, независимо от настроек рестарта.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TransferIntent {
+    pub recorded_at: DateTime<Utc>,
+    pub timeout_secs: u64,
+    pub not_executed: bool,
+}
+
+impl TransferIntent {
+    pub fn check_retry(&self, now: DateTime<Utc>) -> Result<()> {
+        const MARGIN_SECS: u64 = 30;
+        if !self.not_executed {
+            let delay = self
+                .timeout_secs
+                .checked_add(MARGIN_SECS)
+                .and_then(|secs| i64::try_from(secs).ok())
+                .and_then(chrono::Duration::try_seconds)
+                .and_then(|d| self.recorded_at.checked_add_signed(d))
+                .ok_or_else(|| anyhow!("некорректный срок INSERT"))?;
+            if self.timeout_secs == 0 || now < delay {
+                bail!(
+                    "исход INSERT неизвестен, повтор разрешён не раньше {delay}. Повторите запуск после сверки"
+                )
+            }
+        }
+        Ok(())
+    }
+}
+
+/// До POST можно отбросить собственный черновик. После — только сверять исход.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum Pending {
+    Draft {
+        attempt_id: String,
+    },
+    Frozen(Box<Frozen>),
+    Transfer {
+        frozen: Box<Frozen>,
+        part: usize,
+        // Для старой попытки без времени разрешена только сверка.
+        #[serde(default)]
+        intent: Option<TransferIntent>,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum Coverage {
+    AllPairs,
+    Between {
+        lower: Option<Revision>,
+        upper: Revision,
+    },
+}
+
+impl From<HistoryQuery<'_>> for Coverage {
+    fn from(query: HistoryQuery<'_>) -> Self {
+        match query {
+            HistoryQuery::Between { lower, upper } => Self::Between {
+                lower: lower.cloned(),
+                upper: upper.clone(),
+            },
+            _ => Self::AllPairs,
+        }
+    }
+}
+
+impl Coverage {
+    pub fn contains(&self, revision: &Revision) -> Result<bool> {
+        match self {
+            Self::AllPairs => Ok(true),
+            Self::Between { lower, upper } => Ok(!revision.cmp_checked(upper)?.is_gt()
+                && match lower {
+                    Some(b) => !revision.cmp_checked(b)?.is_lt(),
+                    None => true,
+                }),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Frozen {
+    pub coverage: Coverage,
+    pub respond_async: bool,
+    pub request: PublishRequest,
+    pub proposed: Position,
+    pub operation_id: Option<String>,
+    pub refusal: Option<Refusal>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Checkpoint {
+    // Оба ключа обязательны даже при null. Потеря поля pending не должна
+    // превращать неизвестный исход в разрешение на новое чтение.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub position: Option<Position>,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub pending: Option<Pending>,
+}
+
+#[derive(Debug)]
+pub struct GuaranteeViolation(pub Pair);
+impl std::fmt::Display for GuaranteeViolation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "нарушена гарантия конфигурации: пара ({}, {}) уже принята",
+            self.0.id, self.0.revision
+        )
+    }
+}
+impl std::error::Error for GuaranteeViolation {}
+
+#[derive(Debug)]
+pub struct CheckedDuplicate(pub Pair);
+impl std::fmt::Display for CheckedDuplicate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "повтор в проверенной области: дефект загрузчика или второй писатель, пара ({}, {})",
+            self.0.id, self.0.revision
+        )
+    }
+}
+impl std::error::Error for CheckedDuplicate {}
 
 /// Исход попытки.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1182,36 +1382,99 @@ pub enum RegisterOutcome {
     Declined(String),
 }
 
-/// Контракт сервиса поставки. Локальная имитация — `local.rs`.
-/// Реализация обязана давать взаимное исключение по входу и хранить состояние
-/// только на своей стороне: собственной БД прогресса у загрузчика нет.
-pub trait Typeql: Send + Sync {
-    fn overlap(&self, req: &OverlapRequest) -> Result<Window>;
-    fn prepare(&self, req: &PrepareRequest) -> Result<Prepared>;
-    /// Попытка с заранее закреплённой синтетической ревизией поставки.
-    /// Доступна только у реализации, которая умеет отдавать последние принятые
-    /// состояния через [`Typeql::latest`]: без них режим генерации обязан
-    /// завершиться понятной диагностикой, а не считать строки новыми.
-    fn prepare_batch(&self, _req: &PrepareRequest, _revision: i64) -> Result<Prepared> {
-        bail!("TypeQL не поддерживает синтетическую ревизию")
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TransferState {
+    Complete,
+    Missing,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TransferMode {
+    First,
+    Resume,
+    VerifyOnly,
+}
+
+/// Чтение только опубликованного префикса, включая ещё не обработанные поставки.
+/// При неполном чтении обязательно возвращать ошибку.
+pub trait InputStore: Send + Sync {
+    fn generation(&self, entry: &str) -> Result<u64>;
+    /// Только локальные имитации используют номер каталога как поколение.
+    fn publication_generation(&self, entry: &str) -> Result<String> {
+        Ok(self.generation(entry)?.to_string())
     }
-    /// Последние принятые состояния запрошенных ключей на закреплённом срезе
-    /// попытки, включая `Deleted`. Ответ обязан содержать запись для каждого
-    /// переданного ID: `None` означает «ключа в истории нет». Пропуск ключа в
-    /// карте — ошибка реализации, а не отсутствие состояния.
-    fn latest(&self, _attempt_id: &str, _ids: &[Id]) -> Result<HashMap<Id, Option<LogicalState>>> {
-        bail!("TypeQL не поддерживает запрос последних состояний")
+    fn stage(
+        &self,
+        job: &Job,
+        _: &Prepared,
+        _: HistoryQuery<'_>,
+    ) -> Result<Option<Box<dyn crate::stage::Stage + '_>>> {
+        if matches!(job.mode, Mode::Full) {
+            bail!("хранилище не поддерживает полную выгрузку")
+        }
+        Ok(None)
     }
-    /// Запись одного физического блока в черновик.
+    fn transfer_timeout_secs(&self) -> u64 {
+        0
+    }
+    /// Missing допустим только при VerifyOnly для полностью отсутствующей части.
+    /// Частичное совпадение всегда ошибка, включая повтор перед POST.
+    fn transfer(&self, _: &PublishRequest, _: usize, _: TransferMode) -> Result<TransferState> {
+        bail!("перенос в удалённое хранилище не поддерживается")
+    }
+    fn cleanup(&self, _: &str) -> Result<()> {
+        Ok(())
+    }
+    fn remote(&self) -> bool {
+        false
+    }
+    fn duplicates(&self, _: &PublishRequest, _: &[Pair]) -> Result<Vec<Pair>> {
+        Ok(Vec::new())
+    }
+    fn preflight(&self, _: &str) -> Result<()> {
+        Ok(())
+    }
+    /// Без checkpoint исход предыдущей попытки неизвестен. При следах
+    /// незавершённой записи за префиксом (включая N+1) обязательно остановиться.
+    /// При AllPairs, BatchTail и MaxRevision вернуть также максимум опубликованной истории.
+    fn history(&self, entry: &str, generation: u64, query: HistoryQuery<'_>) -> Result<Window>;
+    fn authorize_retry(&self, _: &PublishRequest) -> Result<()> {
+        Ok(())
+    }
+    /// Проверить отсутствие публикации и строк во всех ветвях. Строки не удалять.
+    fn confirm_cleared(&self, _: &PublishRequest) -> Result<()> {
+        bail!("хранилище не умеет подтверждать очистку черновика")
+    }
+    fn begin(&self, req: &PrepareRequest) -> Result<Prepared>;
+    fn states(&self, attempt_id: &str, ids: &[Id]) -> Result<HashMap<Id, Option<LogicalState>>>;
     fn write_part(&self, attempt_id: &str, block: &PartBlock) -> Result<()>;
-    /// Публикация манифеста и передача предлагаемых границ.
-    fn finish(&self, req: &FinishRequest) -> Result<Outcome>;
-    /// Исход по идентификатору попытки. Повторное чтение ничего не публикует.
-    fn status(&self, attempt_id: &str) -> Result<Outcome>;
-    /// Прервать и очистить неопубликованную попытку.
     fn abort(&self, attempt_id: &str) -> Result<()>;
-    /// Регистрация формата для неизвестной формы.
     fn register(&self, proposal: &FormatProposal) -> Result<RegisterOutcome>;
+}
+
+/// Писатель владеет блокировкой до выхода из опроса, включая обработку ошибок.
+pub trait CheckpointStore: Send + Sync {
+    fn lock(&self, entry: &str) -> Result<Box<dyn Send>>;
+    fn read(&self, entry: &str, generation: u64) -> Result<Checkpoint>;
+    fn save(&self, entry: &str, generation: u64, checkpoint: &Checkpoint) -> Result<()>;
+}
+
+/// Err означает неизвестный исход. Отказы 409 и 422 — окончательные ответы.
+pub trait Publisher: Send + Sync {
+    fn respond_async(&self) -> bool {
+        false
+    }
+    fn post_with_mode(&self, request: &PublishRequest, _: bool) -> Result<Publication> {
+        self.post(request)
+    }
+    fn post(&self, request: &PublishRequest) -> Result<Publication>;
+    fn poll(&self, request: &PublishRequest, operation_id: &str) -> Result<Publication>;
+}
+
+pub trait Backend: Send + Sync {
+    fn input(&self) -> &dyn InputStore;
+    fn checkpoints(&self) -> &dyn CheckpointStore;
+    fn publisher(&self) -> &dyn Publisher;
 }
 
 /// Воспроизводимые отказы для проверки восстановления.
@@ -1220,10 +1483,10 @@ pub struct Faults {
     /// Отказать поставке, если в ней есть часть этой ветви.
     #[serde(default)]
     pub reject_version: Option<i64>,
-    /// Сколько вызовов `status` вернут `Checking` до исхода (долгая проверка).
+    /// Сколько вызовов `poll` вернут `Checking` до исхода (долгая проверка).
     #[serde(default)]
     pub slow_check: u32,
-    /// `finish` публикует попытку, но возвращает ошибку связи (потеря ответа).
+    /// Имитация принимает POST, но возвращает ошибку связи (потеря ответа).
     #[serde(default)]
     pub drop_response: bool,
     /// Ошибка записи после N успешных блоков (сбой после блока).
@@ -1242,7 +1505,7 @@ pub struct Stats {
     pub pages: u64,
     /// Прочитано записей, включая повторы страниц.
     pub read: u64,
-    /// Пропущено как известная пара (окно TypeQL или повтор внутри попытки).
+    /// Пропущено как известная пара (окно загрузчика или повтор внутри попытки).
     pub repeated: u64,
     /// Новых состояний отобрано.
     pub new: u64,
@@ -1386,6 +1649,8 @@ mod incremental_model_tests {
         let mut options = InputOptions {
             by: Some("field \"name".into()),
             batch_revision: true,
+            keep_missing: false,
+            max_missing_percent: None,
         };
         assert!(options.validate(&source, &incremental).is_ok());
         options.by = Some("revision".into());

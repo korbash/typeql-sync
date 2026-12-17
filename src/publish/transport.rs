@@ -1,6 +1,6 @@
 //! Транспорт публикации: один клиент, общий срок и адреса операции.
 //!
-//! Только петля `127.0.0.1` и фиксированные пути. Редиректы, прокси и
+//! HTTPS-шлюз или локальная петля и фиксированные пути. Редиректы, прокси и
 //! молчаливые повторы запрещены. Ни токен, ни тела, ни идентификаторы
 //! операций в диагностику не попадают.
 
@@ -29,6 +29,7 @@ pub struct Reply {
     pub status: u16,
     pub body: Vec<u8>,
     pub location: Option<String>,
+    pub retry_after: Option<Duration>,
 }
 
 /// Идентификатор операции: ровно 32 строчных hex по контракту сервера.
@@ -58,7 +59,7 @@ pub fn check_location(location: &str, id: &str) -> Result<()> {
 /// Клиент с общим сроком на всю команду.
 pub struct Http {
     client: reqwest::blocking::Client,
-    port: u16,
+    base: String,
     token: String,
     timeout: Duration,
     /// Общий срок для асинхронного режима. В синхронном его нет.
@@ -72,6 +73,13 @@ pub struct Http {
 impl Http {
     /// Срок асинхронного режима отсчитывается от старта, включая готовность.
     pub fn new(port: u16, token: String, timeout: Duration, shared_deadline: bool) -> Result<Self> {
+        let base = if port == 0 {
+            let url = std::env::var("TYPEQL_SYNC_SERVER_URL")
+                .map_err(|_| anyhow!("нужен TYPEQL_SYNC_SERVER_URL или локальный порт"))?;
+            crate::destination::check_url(&url)?
+        } else {
+            format!("http://{HOST}:{port}")
+        };
         let client = reqwest::blocking::Client::builder()
             .timeout(timeout)
             .connect_timeout(timeout)
@@ -85,7 +93,7 @@ impl Http {
             .map_err(|_| anyhow!("не удалось подготовить HTTP-клиент"))?;
         Ok(Self {
             client,
-            port,
+            base,
             token,
             timeout,
             deadline: shared_deadline.then(|| Instant::now() + timeout),
@@ -106,7 +114,7 @@ impl Http {
     }
 
     fn url(&self, path: &str) -> String {
-        format!("http://{HOST}:{}{path}", self.port)
+        format!("{}{path}", self.base)
     }
 
     /// Готовность сервера. Авторизация здесь не передаётся.
@@ -148,15 +156,38 @@ impl Http {
     /// Один опрос операции по фиксированному пути и тем же токеном.
     pub fn operation(&self, id: &str) -> Result<Reply> {
         check_id(id)?;
-        let budget = self.budget()?;
-        let request = self
-            .client
-            .get(self.url(&format!("{OPERATIONS}{id}{WAIT}")))
-            .header(reqwest::header::ACCEPT, "application/json")
-            .bearer_auth(&self.token)
-            .timeout(budget);
-        self.polls.fetch_add(1, Ordering::Relaxed);
-        reply(request)
+        let mut retried = false;
+        loop {
+            let request = self
+                .client
+                .get(self.url(&format!("{OPERATIONS}{id}{WAIT}")))
+                .header(reqwest::header::ACCEPT, "application/json")
+                .bearer_auth(&self.token)
+                .timeout(self.budget()?);
+            self.polls.fetch_add(1, Ordering::Relaxed);
+            let result = reply(request);
+            let delay = match &result {
+                Ok(r) if (500..600).contains(&r.status) => r.retry_after,
+                Err(e) if e.is::<ConnectionLost>() => None,
+                _ => return result,
+            };
+            // У отдельной команды один общий deadline. Обычный опрос
+            // после второй ошибки оставляет operation_id для рестарта.
+            if retried && self.deadline.is_none() {
+                return result;
+            }
+            self.wait(delay.unwrap_or(Duration::from_secs(1)))?;
+            retried = true;
+        }
+    }
+
+    pub fn wait(&self, delay: Duration) -> Result<()> {
+        let left = self.budget()?;
+        if delay >= left {
+            bail!("истёк общий срок команды")
+        }
+        std::thread::sleep(delay);
+        Ok(())
     }
 
     /// Число начатых POST публикации. Готовность сюда не входит.
@@ -178,21 +209,33 @@ impl Http {
     }
 }
 
+#[derive(Debug)]
+struct ConnectionLost;
+impl std::fmt::Display for ConnectionLost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("связь прервана или истёк срок")
+    }
+}
+impl std::error::Error for ConnectionLost {}
+
 /// Выполняет запрос и забирает код, единственный Location и тело с пределом.
 ///
 /// Срок запроса у блокирующего клиента покрывает и чтение тела, поэтому
 /// долгий `?wait=20` не может пережить остаток общего срока.
 fn reply(request: reqwest::blocking::RequestBuilder) -> Result<Reply> {
-    let response = request
-        .send()
-        .map_err(|_| anyhow!("связь прервана или истёк срок"))?;
+    let response = request.send().map_err(|_| ConnectionLost)?;
     let status = response.status().as_u16();
+    let retry_after = response
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok()?.parse().ok())
+        .map(Duration::from_secs);
     let location = location(&response)?;
     let mut body = Vec::new();
     response
         .take(MAX_BYTES + 1)
         .read_to_end(&mut body)
-        .map_err(|_| anyhow!("чтение ответа не завершено"))?;
+        .map_err(|_| ConnectionLost)?;
     if body.len() as u64 > MAX_BYTES {
         bail!("ответ: превышен допустимый размер");
     }
@@ -200,6 +243,7 @@ fn reply(request: reqwest::blocking::RequestBuilder) -> Result<Reply> {
         status,
         body,
         location,
+        retry_after,
     })
 }
 

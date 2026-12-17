@@ -19,8 +19,8 @@
 //! Жёсткие границы: абсолютный URL, иной путь, любой query в `Location`,
 //! отсутствующий или повторённый `Location`, подмена идентификатора,
 //! идентификатор не из 32 строчных hex и редирект не принимаются;
-//! `409/422/5xx`, обрыв связи, таймаут и битый JSON останавливают команду без
-//! повторного POST; `--timeout` — один общий предел на всю асинхронную
+//! 409 и 422 окончательны. При потере связи или 5xx повторяется GET,
+//! при утрате операции повторяется POST. Срок общий на всю асинхронную
 //! публикацию, включая готовность, опрос и повтор.
 //!
 //! Транспорт настоящий: одноразовый сервер на `std::net::TcpListener`,
@@ -86,6 +86,7 @@ impl Req {
 enum Resp {
     Reply(u16, String, Vec<(&'static str, String)>),
     Raw(String),
+    Disconnect,
     Stall,
 }
 
@@ -237,6 +238,7 @@ fn serve(
                 head
             }
             Resp::Raw(text) => text,
+            Resp::Disconnect => return,
             Resp::Stall => {
                 // Ждём таймаут клиента, но не дольше жизни теста.
                 for _ in 0..100 {
@@ -372,7 +374,6 @@ fn manifest() -> Value {
         "source": "raw.USERS",
         "generation": "initial",
         "batch_id": 42,
-        "kind": "delta",
         "breaking": false,
         "parts": [
             {"version": 0, "schema_version": 2, "expected_rows": 1},
@@ -382,36 +383,21 @@ fn manifest() -> Value {
 }
 
 fn receipt(m: &Value) -> Value {
-    let parts: Vec<Value> = m["parts"]
+    let rows: u64 = m["parts"]
         .as_array()
-        .expect("части")
+        .unwrap()
         .iter()
-        .map(|p| {
-            json!({
-                "version": p["version"],
-                "schema_version": p["schema_version"],
-                "rows": p["expected_rows"],
-                "content_hash": format!(
-                    "{:064x}",
-                    u128::from(p["version"].as_u64().unwrap_or(0) + 1) * 0x9e37_79b9_7f4a_7c15
-                ),
-            })
-        })
-        .collect();
-    let rows: u64 = parts
-        .iter()
-        .map(|p| p["rows"].as_u64().expect("строки"))
+        .map(|p| p["expected_rows"].as_u64().unwrap())
         .sum();
     json!({
         "status": "published",
         "source": m["source"],
         "generation": m["generation"],
         "batch_id": m["batch_id"],
-        "kind": m["kind"],
         "breaking": m["breaking"],
         "published_at": STAMP,
         "rows": rows,
-        "parts": parts,
+        "content_hash": if rows == 0 {typeql_sync::protocol::batch_hash(&[])} else {"a".repeat(64)},
     })
 }
 
@@ -1244,18 +1230,80 @@ fn poll_rejected_422_stops() {
 }
 
 #[test]
-fn poll_server_error_500_stops() {
-    poll_failure("500", || json_resp(500, &json!({"detail": SECRET_MARK})));
+fn poll_retries_network_and_server_errors_with_retry_after() {
+    for status in [0, 500, 503] {
+        let attempts = AtomicUsize::new(0);
+        let srv = mock(move |r| match (r.method.as_str(), r.route()) {
+            ("GET", "/readyz") => json_resp(200, &json!({})),
+            ("POST", PUBLISH_PATH) => accepted("queued", OP_ID),
+            ("GET", path) if path == op_path(OP_ID) => {
+                if attempts.fetch_add(1, Ordering::SeqCst) > 0 {
+                    json_resp(200, &receipt(&manifest()))
+                } else if status == 0 {
+                    Resp::Disconnect
+                } else {
+                    Resp::Reply(status, "{}".into(), vec![("Retry-After", "1".into())])
+                }
+            }
+            _ => panic!(),
+        });
+        let case = Case::new();
+        let path = case.manifest_file(&manifest().to_string());
+        let before = std::time::Instant::now();
+        run_async(&case, srv.port, &path, &["--timeout", "5"])
+            .ok()
+            .safe();
+        assert!(before.elapsed() >= std::time::Duration::from_secs(1));
+        assert_eq!(srv.posts().len(), 1);
+        assert_eq!(srv.polls().len(), 2);
+    }
 }
 
 #[test]
-fn poll_unavailable_503_stops() {
-    poll_failure("503", || json_resp(503, &json!({"detail": SECRET_MARK})));
+fn retry_after_from_202_cannot_exceed_command_deadline() {
+    let srv = mock(move |r| match r.route() {
+        "/readyz" => json_resp(200, &json!({})),
+        PUBLISH_PATH => Resp::Reply(
+            202,
+            queued("queued", OP_ID).to_string(),
+            vec![("Location", op_path(OP_ID)), ("Retry-After", "60".into())],
+        ),
+        _ => panic!(),
+    });
+    let case = Case::new();
+    let path = case.manifest_file(&manifest().to_string());
+    run_async(&case, srv.port, &path, &["--timeout", "2"])
+        .failed()
+        .safe();
+    assert!(srv.polls().is_empty());
 }
 
 #[test]
-fn poll_not_found_404_stops() {
-    poll_failure("404", || json_resp(404, &json!({"detail": SECRET_MARK})));
+fn missing_operation_repeats_identical_post() {
+    for code in [400, 404] {
+        let posts = AtomicUsize::new(0);
+        let srv = mock(move |r| match (r.method.as_str(), r.route()) {
+            ("GET", "/readyz") => json_resp(200, &json!({})),
+            ("POST", PUBLISH_PATH) if posts.fetch_add(1, Ordering::SeqCst) == 0 => {
+                accepted("queued", OP_ID)
+            }
+            ("POST", PUBLISH_PATH) => json_resp(200, &receipt(&manifest())),
+            ("GET", path) if path == op_path(OP_ID) => json_resp(code, &json!({})),
+            _ => panic!(),
+        });
+        let case = Case::new();
+        let path = case.manifest_file(&manifest().to_string());
+        run_async(&case, srv.port, &path, &["--timeout", "5"])
+            .ok()
+            .safe();
+        let sent = srv.posts();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0].body, sent[1].body);
+        assert!(
+            sent.iter()
+                .all(|r| r.header("prefer") == Some("respond-async"))
+        );
+    }
 }
 
 #[test]

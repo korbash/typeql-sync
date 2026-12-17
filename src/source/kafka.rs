@@ -9,11 +9,11 @@
 //! * граница каждой партиции фиксируется один раз: читаем `[принятое смещение, H)`;
 //! * назначение партиций только вручную (`assign`), группа не используется,
 //!   автоподтверждение и автосохранение смещений выключены;
-//! * первое подключение требует явного подтверждения начального снимка в конфиге;
+//! * первый опрос читает доступный журнал как дельту;
 //! * удалённый ретеншеном диапазон, исчезнувшая партиция и смещение за концом
 //!   журнала останавливают вход с диагностикой; на конец журнала не прыгаем;
 //! * смещения продвигаются только возвратом [`Bounds::offsets`], которые движок
-//!   отдаёт TypeQL и сохраняет лишь при подтверждённом приёме входа.
+//!   сохраняет после сверки квитанции публикации.
 
 use crate::model::*;
 use crate::source::{Bounds, Flow, PageSink, Plan, Source};
@@ -44,28 +44,12 @@ const POLL_STEP: Duration = Duration::from_millis(200);
 /// Диапазоны чтения по водяным знакам и принятой позиции.
 ///
 /// `marks` — фактические `(low, high)` каждой партиции темы, `prev` — принятая
-/// позиция входа, `initial_snapshot` — подтверждение из конфига, что начальный
-/// диапазон журнала является полным согласованным снимком.
-pub fn plan_offsets(
-    marks: &Watermarks,
-    prev: Option<&Position>,
-    initial_snapshot: bool,
-) -> Result<Plan> {
+pub fn plan_offsets(marks: &Watermarks, prev: Option<&Position>) -> Result<Plan> {
     if marks.is_empty() {
         bail!("тема недоступна: метаданные не вернули ни одной партиции");
     }
-    let first = prev.map(|p| !p.snapshot_done).unwrap_or(true);
+    let first = prev.is_none();
     let stored = prev.map(|p| &p.offsets).filter(|m| !m.is_empty());
-
-    if first && !initial_snapshot {
-        bail!(
-            "первое подключение к Kafka требует явного подтверждения начального снимка: \
-             начало доступного журнала само по себе не является полным снимком. \
-             Добавьте `:initial_snapshot()` в конфиг, если начальный диапазон \
-             действительно содержит по одному состоянию на каждый известный ключ, \
-             либо выполните отдельную начальную поставку и подключите поток после неё"
-        );
-    }
 
     if let Some(stored) = stored {
         // Исчезновение партиции — смена идентичности потока, а не повод читать дальше.
@@ -114,11 +98,9 @@ pub fn plan_offsets(
                 // Принятая позиция есть, но смещений в ней нет: где остановилось
                 // прошлое чтение, неизвестно. Молча начинать дельту с начала журнала
                 // нельзя — это либо потеря, либо повтор неизвестного объёма.
-                // Подтверждение снимка в конфиге доказывает полноту только для
-                // первого подключения и позицию принятого снимка не заменяет.
                 if !first {
                     bail!(
-                        "партиция {p}: снимок уже принят, но в принятой позиции нет \
+                        "партиция {p}: поставка уже принята, но в принятой позиции нет \
                          смещения — начало чтения не доказано. Начать с начала журнала \
                          ({low}) нельзя: восстановите позицию или объявите новое \
                          поколение входа"
@@ -131,11 +113,6 @@ pub fn plan_offsets(
     }
 
     Ok(Plan {
-        kind: if first {
-            BatchKind::Snapshot
-        } else {
-            BatchKind::Delta
-        },
         lower: None,
         fresh: None,
         upper: None,
@@ -208,7 +185,6 @@ pub fn close_partition(partition: i32, at: i64, until: i64, obs: Observed) -> Re
 pub struct KafkaSource {
     conn: String,
     topic: String,
-    initial_snapshot: bool,
     read_size: usize,
     meta_timeout: Duration,
     idle_timeout: Duration,
@@ -218,12 +194,7 @@ pub struct KafkaSource {
 impl KafkaSource {
     /// Коннектор по описанию задания и адресам брокеров.
     pub fn connect(job: &Job, brokers: &str) -> Result<KafkaSource> {
-        let SourceSpec::Kafka {
-            conn,
-            topic,
-            initial_snapshot,
-        } = &job.source
-        else {
+        let SourceSpec::Kafka { conn, topic } = &job.source else {
             bail!("источник `{}` не Kafka", job.entry);
         };
         if let Mode::Incremental { overlap, .. } = &job.mode
@@ -237,7 +208,7 @@ impl KafkaSource {
         let consumer: BaseConsumer = ClientConfig::new()
             .set("bootstrap.servers", brokers)
             // Группа не используется: партиции назначаются вручную, смещения
-            // подтверждаются только приёмом входа на стороне TypeQL.
+            // сохраняются загрузчиком после подтверждения публикации.
             .set("group.id", format!("typeql-sync-{}", job.entry))
             .set("enable.auto.commit", "false")
             .set("enable.auto.offset.store", "false")
@@ -252,7 +223,6 @@ impl KafkaSource {
         Ok(KafkaSource {
             conn: conn.clone(),
             topic: topic.clone(),
-            initial_snapshot: *initial_snapshot,
             read_size: job.batch.read.max(1),
             meta_timeout: META_TIMEOUT,
             idle_timeout: IDLE_TIMEOUT,
@@ -322,7 +292,7 @@ impl Source for KafkaSource {
 
     fn plan(&mut self, prev: Option<&Position>) -> Result<Plan> {
         let marks = self.watermarks()?;
-        plan_offsets(&marks, prev, self.initial_snapshot)
+        plan_offsets(&marks, prev)
             .with_context(|| format!("Kafka `{}`, тема `{}`", self.conn, self.topic))
     }
 

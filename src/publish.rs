@@ -1,27 +1,26 @@
 //! Публикация готового черновика батча через TypeQL Server.
 //!
-//! Отдельная операция: загрузчик передаёт уже завершённый неизменяемый манифест,
-//! проверяется готовность сервера, затем выполняется ровно один
-//! `POST /api/v1/batches/publish`. Повтор допустим только после сверенного
-//! первого `200 published` и только байт в байт тем же телом.
+//! После проверки готовности отправляем неизменяемый манифест. Сверочный
+//! повтор и восстановление потерянной операции передают те же байты.
 //!
-//! По умолчанию ответ синхронный: годится и старый сервер. С `respond_async`
+//! По умолчанию ответ синхронный. С `respond_async`
 //! к тому же POST добавляется `Prefer: respond-async`, и сервер вправе
 //! ответить `202` с идентификатором операции — тогда её исход дочитывается
-//! опросом по фиксированному адресу. Новых POST при этом не возникает.
+//! опросом по фиксированному адресу.
 //!
 //! Локальное состояние, планировщик и прочие команды не затрагиваются.
 //!
 //! Разделение вывода: при успехе наружу идёт только проверенная квитанция
-//! сервера, она по контракту содержит `batch_id`, номера версий и `content_hash`
+//! сервера, она по контракту содержит `batch_id`, число строк и общий `content_hash`
 //! — это и есть результат для дальнейшей обработки. В диагностику ошибок
 //! не попадает ничего из данных: ни токен, ни путь к манифесту, ни тело ответа,
 //! ни сообщения сервера, ни значения полей.
 
 pub mod transport;
 
+pub use crate::protocol::*;
 use anyhow::{Result, bail};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::io::Read as _;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -33,64 +32,6 @@ pub const TOKEN_ENV: &str = "TYPEQL_SYNC_LOADER_TOKEN";
 pub const MIN_TIMEOUT: u64 = 1;
 pub const MAX_TIMEOUT: u64 = 600;
 pub const DEFAULT_TIMEOUT: u64 = 600;
-
-/// Вид поставки по контракту входа.
-#[derive(Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Debug)]
-#[serde(rename_all = "lowercase")]
-pub enum Kind {
-    Snapshot,
-    Delta,
-}
-
-/// Часть манифеста: номер версии, формат и ожидаемое число строк.
-#[derive(Deserialize, Serialize, Clone, Debug)]
-#[serde(deny_unknown_fields)]
-pub struct Part {
-    pub version: i64,
-    pub schema_version: i64,
-    pub expected_rows: i64,
-}
-
-/// Готовый неизменяемый манифест поставки.
-#[derive(Deserialize, Serialize, Clone, Debug)]
-#[serde(deny_unknown_fields)]
-pub struct Manifest {
-    pub source: String,
-    pub generation: String,
-    pub batch_id: i64,
-    pub kind: Kind,
-    /// По умолчанию ложно: обычная поставка не ломает потребителей.
-    #[serde(default)]
-    pub breaking: bool,
-    pub parts: Vec<Part>,
-}
-
-/// Часть серверной квитанции: фактические строки и хэш считает сервер.
-#[derive(Deserialize, Serialize, Clone, PartialEq, Eq, Debug)]
-#[serde(deny_unknown_fields)]
-pub struct ReceiptPart {
-    pub version: i64,
-    pub schema_version: i64,
-    pub rows: i64,
-    pub content_hash: String,
-}
-
-/// Полная квитанция успешной публикации.
-#[derive(Deserialize, Serialize, Clone, PartialEq, Eq, Debug)]
-#[serde(deny_unknown_fields)]
-pub struct Receipt {
-    pub status: String,
-    pub source: String,
-    pub generation: String,
-    pub batch_id: i64,
-    pub kind: Kind,
-    pub breaking: bool,
-    /// Время фиксации сервером. По контракту это строка, не число.
-    pub published_at: String,
-    /// Сумма физических строк всех частей: может превысить i64.
-    pub rows: u64,
-    pub parts: Vec<ReceiptPart>,
-}
 
 /// Промежуточный ответ `202`: операция принята, исход ещё не определён.
 ///
@@ -127,35 +68,9 @@ fn note(progress: bool, line: &str) {
     }
 }
 
-/// Непустая строка без краевых пробелов и управляющих символов.
-fn check_text(value: &str, name: &str) -> Result<()> {
-    if value.is_empty() || value.trim() != value {
-        bail!("поле {name}: ожидается непустая строка без краевых пробелов");
-    }
-    if value
-        .chars()
-        .any(|c| (c as u32) < 0x20 || ((c as u32) >= 0x7F && (c as u32) <= 0x9F))
-    {
-        bail!("поле {name}: недопустимый управляющий символ");
-    }
-    Ok(())
-}
-
-/// Строчный hex ровно из 64 символов.
-fn is_hex64(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
 /// Проверяет исходную форму JSON до типизированного разбора.
 ///
-/// Serde принимает структуру из позиционного массива, а unit-вариант
-/// перечисления — из объекта вида `{"delta": null}`. Сервер требует иного:
-/// корень — объект, `kind` — строка, `parts` — массив объектов. Без этой
-/// проверки неверный файл мог бы незаметно стать валидной публикацией после
-/// повторной сериализации.
+/// Serde допускает позиционные массивы. На проводе нужны объекты.
 fn check_object(raw: &[u8], what: &str) -> Result<serde_json::Map<String, serde_json::Value>> {
     let value: serde_json::Value = match serde_json::from_slice(raw) {
         Ok(value) => value,
@@ -167,13 +82,9 @@ fn check_object(raw: &[u8], what: &str) -> Result<serde_json::Map<String, serde_
     }
 }
 
-/// Форма манифеста и квитанции: объект, строковый `kind`, массив объектов.
+/// Форма манифеста и квитанции: объект, массив объектов.
 fn check_shape(raw: &[u8], what: &str) -> Result<()> {
     let object = check_object(raw, what)?;
-    match object.get("kind") {
-        Some(kind) if kind.is_string() => {}
-        _ => bail!("{what}: поле kind должно быть строкой"),
-    }
     match object.get("parts") {
         Some(serde_json::Value::Array(parts)) => {
             if !parts.iter().all(serde_json::Value::is_object) {
@@ -216,7 +127,7 @@ pub fn check_timeout(seconds: u64) -> Result<Duration> {
 
 /// Проверяет параметры вызова независимо от способа их получения.
 fn check_options(options: &Options<'_>) -> Result<()> {
-    if options.port < 1 {
+    if options.port < 1 && std::env::var_os("TYPEQL_SYNC_SERVER_URL").is_none() {
         bail!("порт: ожидается значение от 1 до 65535");
     }
     if options.timeout < Duration::from_secs(MIN_TIMEOUT)
@@ -254,92 +165,12 @@ pub fn load_manifest(path: &Path) -> Result<Manifest> {
     Ok(manifest)
 }
 
-/// Проверяет значения манифеста по контракту публикации.
-pub fn check_manifest(manifest: &Manifest) -> Result<()> {
-    check_text(&manifest.source, "source")?;
-    check_text(&manifest.generation, "generation")?;
-    if manifest.batch_id < 1 {
-        bail!("поле batch_id: ожидается положительное целое");
-    }
-    if manifest.parts.is_empty() {
-        bail!("поле parts: ожидается непустой список частей");
-    }
-    let mut previous: Option<i64> = None;
-    let mut total: u64 = 0;
-    for part in &manifest.parts {
-        if part.version < 0 {
-            bail!("поле version: ожидается неотрицательное целое");
-        }
-        if previous.is_some_and(|p| part.version <= p) {
-            bail!("поле parts: версии должны строго возрастать без повторов");
-        }
-        previous = Some(part.version);
-        if part.schema_version < 1 {
-            bail!("поле schema_version: ожидается положительное целое");
-        }
-        if part.expected_rows < 0 {
-            bail!("поле expected_rows: ожидается неотрицательное целое");
-        }
-        total = match total.checked_add(part.expected_rows as u64) {
-            Some(sum) => sum,
-            None => bail!("поле parts: сумма ожидаемых строк вне допустимых границ"),
-        };
-    }
-    Ok(())
-}
-
-/// Полная сверка квитанции с манифестом. Возвращает сумму строк.
-pub fn check_receipt(receipt: &Receipt, manifest: &Manifest) -> Result<u64> {
-    if receipt.status != "published" {
-        bail!("квитанция: статус не published");
-    }
-    if receipt.source != manifest.source
-        || receipt.generation != manifest.generation
-        || receipt.kind != manifest.kind
-    {
-        bail!("квитанция: поля поставки не совпадают с манифестом");
-    }
-    if receipt.batch_id != manifest.batch_id {
-        bail!("квитанция: поле batch_id не совпадает с манифестом");
-    }
-    if receipt.breaking != manifest.breaking {
-        bail!("квитанция: поле breaking не совпадает с манифестом");
-    }
-    check_text(&receipt.published_at, "published_at")?;
-    if receipt.parts.len() != manifest.parts.len() {
-        bail!("квитанция: число частей не совпадает с манифестом");
-    }
-    let mut total: u64 = 0;
-    for (expected, part) in manifest.parts.iter().zip(&receipt.parts) {
-        if part.version != expected.version {
-            bail!("квитанция: номер версии части не совпадает");
-        }
-        if part.schema_version != expected.schema_version {
-            bail!("квитанция: номер формата части не совпадает");
-        }
-        if part.rows < 0 || part.rows != expected.expected_rows {
-            bail!("квитанция: число строк части не совпадает с ожидаемым");
-        }
-        if !is_hex64(&part.content_hash) {
-            bail!("квитанция: content_hash части не является 64 hex в нижнем регистре");
-        }
-        total = match total.checked_add(part.rows as u64) {
-            Some(sum) => sum,
-            None => bail!("квитанция: сумма строк вне допустимых границ"),
-        };
-    }
-    if receipt.rows != total {
-        bail!("квитанция: сумма строк не совпадает с суммой частей");
-    }
-    Ok(total)
-}
-
 /// Разбирает тело ответа: сначала исходная форма, затем строгие типы.
 fn parse_receipt(raw: &[u8], what: &str) -> Result<Receipt> {
     if raw.len() as u64 > MAX_BYTES {
         bail!("{what}: превышен допустимый размер");
     }
-    check_shape(raw, what)?;
+    check_object(raw, what)?;
     // Повторы ключей и лишние поля отвергает строгий разбор в структуру.
     match serde_json::from_slice(raw) {
         Ok(receipt) => Ok(receipt),
@@ -407,6 +238,17 @@ pub fn publish(options: &Options<'_>) -> Result<Receipt> {
 /// Ход работы — параметр вызова, а не поле `Options`: прежние struct literal
 /// у пользователей библиотеки остаются рабочими.
 pub fn publish_with_progress(options: &Options<'_>, progress: bool) -> Result<Receipt> {
+    publish_checked(options, progress, None)
+}
+
+pub fn publish_checked(
+    options: &Options<'_>,
+    progress: bool,
+    expected_hash: Option<&str>,
+) -> Result<Receipt> {
+    if expected_hash.is_some_and(|h| !crate::physical::is_content_hash(h)) {
+        bail!("неверный --expected-hash")
+    }
     check_options(options)?;
     let token = token_from_env()?;
     let manifest = load_manifest(options.manifest)?;
@@ -417,7 +259,7 @@ pub fn publish_with_progress(options: &Options<'_>, progress: bool) -> Result<Re
     }
     // Общий срок асинхронного режима включает готовность, опрос и повтор.
     let http = transport::Http::new(options.port, token, options.timeout, options.respond_async)?;
-    let outcome = network(&http, options, &manifest, &body, progress);
+    let outcome = network(&http, options, &manifest, &body, progress, expected_hash);
     // Итог сетевого этапа сообщается и при успехе, и при ошибке.
     note(
         progress,
@@ -438,6 +280,7 @@ fn network(
     manifest: &Manifest,
     body: &[u8],
     progress: bool,
+    expected_hash: Option<&str>,
 ) -> Result<Receipt> {
     http.ready()?;
     // Ход работы живёт вместе с операцией, а не в параметрах публикации.
@@ -446,6 +289,9 @@ fn network(
         ..Session::default()
     };
     let first = attempt(http, options, manifest, body, &mut session, false)?;
+    if expected_hash.is_some_and(|h| h != first.content_hash) {
+        bail!("квитанция: content_hash не совпадает с ожидаемым, строки не менять")
+    }
     if options.check_replay {
         let repeat = attempt(http, options, manifest, body, &mut session, true)?;
         // Обе квитанции прошли строгий разбор, поэтому равенство типов
@@ -506,32 +352,48 @@ fn attempt(
     } else {
         ", строки не менять"
     };
-    let reply = match http.post(body, options.respond_async) {
-        Ok(reply) => reply,
-        Err(_) => bail!("{stage}: исход неизвестен, связь потеряна или истёк срок{tail}"),
-    };
-    match reply.status {
-        200 => verify(&reply.body, manifest, stage, tail),
-        202 if !options.respond_async => bail!(
-            "{stage}: сервер ответил 202, требуется флаг --respond-async; \
+    let mut announced = false;
+    loop {
+        let reply = match http.post(body, options.respond_async) {
+            Ok(reply) => reply,
+            Err(_) => bail!("{stage}: исход неизвестен, связь потеряна или истёк срок{tail}"),
+        };
+        match reply.status {
+            200 => return verify(&reply.body, manifest, stage, tail),
+            202 if !options.respond_async => bail!(
+                "{stage}: сервер ответил 202, требуется флаг --respond-async; \
              дальнейшие запросы не выполняются{tail}"
-        ),
-        202 => {
-            let id = session
-                .accept(&reply)
-                .map_err(|problem| anyhow::anyhow!("{stage}: исход неизвестен, {problem}{tail}"))?;
-            // Только первичный POST и только после полной проверки 202:
-            // до первого GET, не для опроса и не для повтора.
-            if !after {
-                note(session.progress, "typeql-sync accepted=202");
+            ),
+            202 => {
+                let id = session.accept(&reply).map_err(|problem| {
+                    anyhow::anyhow!("{stage}: исход неизвестен, {problem}{tail}")
+                })?;
+                // Только первичный POST и только после полной проверки 202:
+                // до первого GET, не для опроса и не для повтора.
+                if !after && !announced {
+                    announced = true;
+                    note(session.progress, "typeql-sync accepted=202");
+                }
+                if let Some(delay) = reply.retry_after {
+                    http.wait(delay).map_err(|_| {
+                        anyhow::anyhow!("{stage}: исход неизвестен, истёк общий срок{tail}")
+                    })?;
+                }
+                if let Some(receipt) = poll(http, manifest, session, &id, stage, tail)? {
+                    return Ok(receipt);
+                }
+                session.id = None;
+                http.wait(Duration::from_secs(1))?;
             }
-            poll(http, manifest, session, &id, stage, tail)
+            422 if rejected(&reply.body, manifest).is_err() => {
+                bail!("{stage}: исход неизвестен, повреждённый или чужой ответ 422{tail}")
+            }
+            status => return Err(reject(status, false, stage, tail)),
         }
-        status => Err(reject(status, false, stage, tail)),
     }
 }
 
-/// Опрос операции до окончательного исхода. Новых POST не выполняет.
+/// None — операция недоступна по сверённому адресу, повторяем прежний POST.
 fn poll(
     http: &transport::Http,
     manifest: &Manifest,
@@ -539,7 +401,7 @@ fn poll(
     id: &str,
     stage: &str,
     tail: &str,
-) -> Result<Receipt> {
+) -> Result<Option<Receipt>> {
     loop {
         let started = Instant::now();
         let reply = match http.operation(id) {
@@ -547,7 +409,8 @@ fn poll(
             Err(_) => bail!("{stage}: исход неизвестен, связь потеряна или истёк срок{tail}"),
         };
         match reply.status {
-            200 => return verify(&reply.body, manifest, stage, tail),
+            200 => return verify(&reply.body, manifest, stage, tail).map(Some),
+            400 | 404 => return Ok(None),
             // Негодный промежуточный 202 тоже не доказывает отсутствия
             // публикации: операция уже принята сервером.
             202 => {
@@ -555,10 +418,17 @@ fn poll(
                     anyhow::anyhow!("{stage}: исход неизвестен, {problem}{tail}")
                 })?;
             }
+            422 if rejected(&reply.body, manifest).is_err() => {
+                bail!("{stage}: исход неизвестен, повреждённый или чужой ответ 422{tail}")
+            }
             status => return Err(reject(status, true, stage, tail)),
         }
         // Сервер ответил сразу — выдержать паузу, чтобы не частить опросом.
-        if http.pause(started.elapsed()).is_err() {
+        if reply
+            .retry_after
+            .map_or_else(|| http.pause(started.elapsed()), |d| http.wait(d))
+            .is_err()
+        {
             bail!("{stage}: исход неизвестен, истёк общий срок{tail}");
         }
     }
@@ -575,5 +445,145 @@ fn verify(raw: &[u8], manifest: &Manifest, stage: &str, tail: &str) -> Result<Re
             "{stage}: ответ 200 не прошёл сверку ({problem}); исход неизвестен, \
              дальнейшие запросы не выполняются{tail}"
         ),
+    }
+}
+
+/// В примере 422 для поля (в том числе Unexpected NULL) тоже есть id
+/// и revision. Без доказательства из истории это только кандидаты.
+fn rejected(body: &[u8], m: &Manifest) -> Result<crate::model::Refusal> {
+    use crate::model::{Pair, Refusal};
+    #[derive(Deserialize)]
+    struct Rejection {
+        status: String,
+        source: String,
+        generation: String,
+        batch_id: i64,
+        #[serde(default)]
+        violations: serde_json::Value,
+    }
+    if let Ok(r) = serde_json::from_slice::<Rejection>(body)
+        && r.status == "rejected"
+        && r.source == m.source
+        && r.generation == m.generation
+        && r.batch_id == m.batch_id
+    {
+        // Идентичность отказа задаёт конверт. violations лишь подсказывает
+        // пары, которые можно независимо проверить по опубликованной истории.
+        let pairs = r
+            .violations
+            .as_array()
+            .into_iter()
+            .flatten()
+            .cloned()
+            .filter_map(|v| serde_json::from_value::<Pair>(v).ok())
+            .collect::<Vec<_>>();
+        if !pairs.is_empty() {
+            return Ok(Refusal::Violations(pairs));
+        }
+        return Ok(Refusal::Rejected("сервер отклонил поставку".into()));
+    }
+    bail!("исход неизвестен: повреждённый или чужой ответ 422")
+}
+
+/// Публикатор обычного опроса. Pending и повторы принадлежат движку.
+pub struct HttpPublisher {
+    http: transport::Http,
+    retry_after: std::sync::Mutex<Option<Duration>>,
+    respond_async: bool,
+}
+impl HttpPublisher {
+    pub fn from_env() -> Result<Self> {
+        let port = if std::env::var_os("TYPEQL_SYNC_SERVER_URL").is_some() {
+            0
+        } else {
+            std::env::var("TYPEQL_SYNC_SERVER_PORT")
+                .ok()
+                .and_then(|v| v.parse::<u16>().ok())
+                .filter(|p| *p > 0)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "нужен TYPEQL_SYNC_SERVER_URL или локальный TYPEQL_SYNC_SERVER_PORT"
+                    )
+                })?
+        };
+        let respond_async = match std::env::var("TYPEQL_SYNC_RESPOND_ASYNC").as_deref() {
+            Ok("1") => true,
+            Err(std::env::VarError::NotPresent) | Ok("0") => false,
+            _ => bail!("TYPEQL_SYNC_RESPOND_ASYNC должен быть 0 или 1"),
+        };
+        Ok(Self {
+            retry_after: Default::default(),
+            http: transport::Http::new(
+                port,
+                token_from_env()?,
+                Duration::from_secs(DEFAULT_TIMEOUT),
+                false,
+            )?,
+            respond_async,
+        })
+    }
+
+    fn result(
+        &self,
+        reply: transport::Reply,
+        id: Option<&str>,
+        respond_async: bool,
+        manifest: &Manifest,
+    ) -> Result<crate::model::Publication> {
+        use crate::model::{Publication, Refusal};
+        Ok(match reply.status {
+            200 => Publication::Published(parse_receipt(&reply.body, "публикация")?),
+            400 | 404 if id.is_some() => Publication::OperationMissing,
+            202 if respond_async || id.is_some() => {
+                *self.retry_after.lock().unwrap() = reply.retry_after;
+                let mut session = Session {
+                    id: id.map(str::to_string),
+                    progress: false,
+                };
+                Publication::Checking {
+                    operation_id: session.accept(&reply)?,
+                }
+            }
+            409 => Publication::Refused(Refusal::Conflict("409: конфликт публикации".into())),
+            422 => Publication::Refused(rejected(&reply.body, manifest)?),
+            status => bail!("исход публикации неизвестен, HTTP {status}"),
+        })
+    }
+}
+impl crate::model::Publisher for HttpPublisher {
+    fn post(&self, r: &crate::model::PublishRequest) -> Result<crate::model::Publication> {
+        self.post_with_mode(r, self.respond_async)
+    }
+    fn respond_async(&self) -> bool {
+        self.respond_async
+    }
+    fn post_with_mode(
+        &self,
+        r: &crate::model::PublishRequest,
+        respond_async: bool,
+    ) -> Result<crate::model::Publication> {
+        check_manifest(&r.manifest)?;
+        self.http.ready()?;
+        self.result(
+            self.http
+                .post(&serde_json::to_vec(&r.manifest)?, respond_async)?,
+            None,
+            respond_async,
+            &r.manifest,
+        )
+    }
+    fn poll(
+        &self,
+        r: &crate::model::PublishRequest,
+        id: &str,
+    ) -> Result<crate::model::Publication> {
+        transport::check_id(id)?;
+        let delay = self.retry_after.lock().unwrap().take();
+        if let Some(d) = delay {
+            self.http.wait(d)?
+        } else {
+            self.http.pause(Duration::ZERO)?
+        }
+        self.result(self.http.operation(id)?, Some(id), true, &r.manifest)
     }
 }

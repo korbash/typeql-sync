@@ -110,21 +110,18 @@ fn binding_covers_scope_only() {
     assert_ne!(pg.binding(), pg_other_conn.binding());
     assert_ne!(pg.binding(), pg_query.binding());
 
-    // Для Kafka привязка — подключение и тема. initial_snapshot снимается
-    // после первого опроса и сменой источника не является.
+    // Для Kafka привязка определяется подключением и темой.
     let k1 = Job {
         source: SourceSpec::Kafka {
             conn: "ev".into(),
             topic: "t".into(),
-            initial_snapshot: true,
         },
         ..base.clone()
     };
     let k2 = Job {
         source: SourceSpec::Kafka {
-            conn: "ev".into(),
+            conn: "another".into(),
             topic: "t".into(),
-            initial_snapshot: false,
         },
         ..base.clone()
     };
@@ -132,11 +129,10 @@ fn binding_covers_scope_only() {
         source: SourceSpec::Kafka {
             conn: "ev".into(),
             topic: "other".into(),
-            initial_snapshot: true,
         },
         ..base.clone()
     };
-    assert_eq!(k1.binding(), k2.binding());
+    assert_ne!(k1.binding(), k2.binding());
     assert_ne!(k1.binding(), k3.binding());
 
     // Режим, перекрытие и верхняя граница меняют смысл сохранённых B и H.
@@ -279,11 +275,15 @@ fn entry_runs_on_non_zero_generation() {
     assert_eq!(r.stats.new, 1);
     assert_eq!(accepted(&r).batches, 1);
 
-    // Новое поколение начинается с чистой позиции: снимок, а не продолжение.
-    let tq2 = Local::open(&dir.path().join("state"), contracts(2)).expect("локальный TypeQL");
-    let r2 = engine::run(&tq2, &job(&file, Mode::default())).expect("вход поколения 2");
-    assert_eq!(r2.stats.new, 1, "позиция поколения 1 не переиспользуется");
-    assert_eq!(accepted(&r2).batches, 1);
+    // Чистый каталог позиции не даёт права заново послать пары семьи.
+    let tq2 = Local::open(&dir.path().join("state"), contracts(2)).unwrap();
+    let err = engine::run(&tq2, &job(&file, Mode::default())).unwrap_err();
+    assert!(format!("{err:#}").contains("перенос истории"));
+    assert!(
+        typeql_sync::local::deliveries(&dir.path().join("state"), ENTRY, 2)
+            .unwrap()
+            .is_empty()
+    );
 }
 
 /// Ход часов источника сам по себе поставки не создаёт.
@@ -294,7 +294,7 @@ fn empty_delta_needs_new_data_or_log_movement() {
     write_rows(&file, &[(1, 10)]);
     let tq = Local::open(&dir.path().join("state"), contracts(0)).expect("локальный TypeQL");
 
-    let first = accepted(&engine::run(&tq, &job(&file, Mode::default())).expect("снимок"));
+    let first = accepted(&engine::run(&tq, &job(&file, Mode::default())).expect("первая дельта"));
     assert_eq!(first.batches, 1);
 
     // Прежние пары, новых состояний нет: повтор не создаёт батч.

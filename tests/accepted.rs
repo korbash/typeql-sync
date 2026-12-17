@@ -81,7 +81,7 @@ fn lines(out: &str) -> Vec<serde_json::Value> {
         .collect()
 }
 
-/// Снимок → повтор без поставки → отказ: принята ровно одна поставка, и
+/// Первая дельта → повтор без поставки → отказ: принята ровно одна поставка, и
 /// `--accepted` показывает только её, не трогая ни источник, ни данные.
 #[test]
 fn принята_одна_поставка_и_только_она_видна() {
@@ -153,4 +153,23 @@ fn потеря_записи_поставки_это_ошибка() {
     assert_ne!(rep.code, 0);
     assert!(rep.out.is_empty(), "вывод при потере: {}", rep.out);
     assert!(rep.err.contains("потеряна"), "stderr:\n{}", rep.err);
+}
+
+#[test]
+fn legacy_registry_stops_both_listing_and_polling() {
+    let case = Case::new("raw.T");
+    case.rows(&[r#"{"id":1,"revision":3,"amount":42}"#]);
+    let dir = case.state.path().join("entries/raw.T/g0");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("accepted.json"), "{}").unwrap();
+    for args in [vec!["raw.T", "--accepted"], vec!["raw.T"]] {
+        let result = case.run(&args);
+        assert_ne!(result.code, 0);
+        assert!(
+            result.err.contains("старый формат локальной имитации"),
+            "{}",
+            result.err
+        );
+        assert!(!dir.join("published.json").exists());
+    }
 }

@@ -18,7 +18,6 @@ pub mod postgres;
 /// Зафиксированные границы одного опроса.
 #[derive(Clone, Debug, Default)]
 pub struct Plan {
-    pub kind: BatchKind,
     /// L — нижняя граница чтения включительно. `None` — открыта до начала данных.
     pub lower: Option<Revision>,
     /// B — начало свежей части, предлагаемая следующая L.
@@ -72,6 +71,9 @@ pub trait PageSink {
     /// не разбирать нагрузку повтора: у принятой пары она может быть непригодной
     /// (новый тип колонки, `NaN`, неоднозначное имя) и не должна останавливать вход.
     /// Повтор всё равно передаётся страницей — движок считает его в `repeated`.
+    fn full(&self) -> bool {
+        false
+    }
     fn known(&self, _pair: &Pair) -> bool {
         false
     }
@@ -109,16 +111,9 @@ pub fn revision_plan(
     h: Option<Revision>,
     rows_bound: Option<Revision>,
 ) -> Result<Plan> {
-    let snapshot = prev.map(|p| !p.snapshot_done).unwrap_or(true);
-    let kind = if snapshot {
-        BatchKind::Snapshot
-    } else {
-        BatchKind::Delta
-    };
-    // Полное чтение и начальный снимок читают всё; дельта — от принятой B.
-    let lower = match (snapshot, mode) {
-        (true, _) | (_, Mode::Full) => None,
-        _ => prev.and_then(|p| p.b.clone()),
+    let lower = match mode {
+        Mode::Full => None,
+        Mode::Incremental { .. } => prev.and_then(|p| p.b.clone()),
     };
     let prev_b = prev.and_then(|p| p.b.as_ref());
     let prev_h = prev.and_then(|p| p.h.as_ref());
@@ -156,7 +151,6 @@ pub fn revision_plan(
         },
     };
     Ok(Plan {
-        kind,
         lower,
         fresh,
         upper: h,
@@ -291,7 +285,6 @@ mod observed_tests {
             upper: Upper::Max,
         };
         let prev = Position {
-            snapshot_done: true,
             b: Some(Revision::Int(5)),
             h: Some(Revision::Int(100)),
             cursor: CursorState {

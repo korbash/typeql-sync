@@ -11,8 +11,7 @@ use rdkafka::producer::{BaseProducer, BaseRecord, Producer};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 use typeql_sync::model::{
-    Batch, BatchKind, Id, Job, Mode, Position, Record, Revision, SourceSpec, VersionOpts,
-    WindowScope,
+    Batch, Id, Job, Mode, Position, Record, Revision, SourceSpec, VersionOpts, WindowScope,
 };
 use typeql_sync::source::kafka::{
     KafkaSource, Observed, Watermarks, close_partition, plan_offsets, unread_report,
@@ -23,13 +22,12 @@ use typeql_sync::source::{Flow, PageSink, Plan, Source};
 // Вспомогательное
 // ---------------------------------------------------------------------------
 
-fn job(topic: &str, initial_snapshot: bool, read: usize) -> Job {
+fn job(topic: &str, read: usize) -> Job {
     Job {
         entry: "raw.EVENTS".to_string(),
         source: SourceSpec::Kafka {
             conn: "events".to_string(),
             topic: topic.to_string(),
-            initial_snapshot,
         },
         mode: Mode::default(),
         batch: Batch {
@@ -43,8 +41,8 @@ fn job(topic: &str, initial_snapshot: bool, read: usize) -> Job {
     }
 }
 
-fn source(brokers: &str, topic: &str, initial_snapshot: bool, read: usize) -> KafkaSource {
-    KafkaSource::connect(&job(topic, initial_snapshot, read), brokers)
+fn source(brokers: &str, topic: &str, read: usize) -> KafkaSource {
+    KafkaSource::connect(&job(topic, read), brokers)
         .expect("клиент Kafka")
         .with_timeouts(Duration::from_secs(5), Duration::from_secs(5))
 }
@@ -53,7 +51,6 @@ fn accepted(offsets: &[(i32, i64)]) -> Position {
     Position {
         offsets: offsets.iter().copied().collect(),
         batches: 1,
-        snapshot_done: true,
         ..Position::default()
     }
 }
@@ -142,25 +139,25 @@ impl Collect {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn first_connection_requires_confirmed_snapshot() {
-    let err = plan_offsets(&marks(&[(0, 0, 5)]), None, false).unwrap_err();
-    let text = err.to_string();
-    assert!(text.contains("initial_snapshot"), "{text}");
-
-    let plan = plan_offsets(&marks(&[(0, 0, 5)]), None, true).expect("подтверждённый снимок");
-    assert_eq!(plan.kind, BatchKind::Snapshot);
-    assert_eq!(plan.offsets, BTreeMap::from([(0, (0, 5))]));
+fn first_delta_starts_at_available_low() {
+    let plan = plan_offsets(&marks(&[(0, 2, 5)]), None).expect("первая дельта");
+    assert_eq!(plan.offsets, BTreeMap::from([(0, (2, 5))]));
     // Курсор revision для Kafka не используется.
     assert!(plan.lower.is_none() && plan.fresh.is_none() && plan.upper.is_none());
 }
 
 #[test]
-fn snapshot_not_done_requires_confirmation_even_with_position() {
+fn position_uses_offsets_without_confirmation() {
     let pos = Position {
         offsets: BTreeMap::from([(0, 2)]),
         ..Position::default()
     };
-    assert!(plan_offsets(&marks(&[(0, 0, 5)]), Some(&pos), false).is_err());
+    assert_eq!(
+        plan_offsets(&marks(&[(0, 0, 5)]), Some(&pos))
+            .unwrap()
+            .offsets[&0],
+        (2, 5)
+    );
 }
 
 /// Позиция есть, смещений в ней нет: начало чтения неизвестно. Без подтверждения
@@ -169,18 +166,10 @@ fn snapshot_not_done_requires_confirmation_even_with_position() {
 fn accepted_position_without_offsets_is_not_a_silent_delta() {
     let pos = Position {
         batches: 3,
-        snapshot_done: true,
         ..Position::default()
     };
-    // Подтверждение снимка в конфиге доказывает полноту только для первого
-    // подключения и принятую позицию не заменяет: отказ при обоих флагах.
-    for confirmed in [false, true] {
-        let err = plan_offsets(&marks(&[(0, 5, 40)]), Some(&pos), confirmed)
-            .expect_err("позиция без смещений должна отказывать");
-        let text = format!("{err:#}");
-        assert!(text.contains("нет смещения"), "{confirmed}: {text}");
-        assert!(text.contains("снимок уже принят"), "{confirmed}: {text}");
-    }
+    let err = plan_offsets(&marks(&[(0, 5, 40)]), Some(&pos)).unwrap_err();
+    assert!(err.to_string().contains("нет смещения"));
 }
 
 #[test]
@@ -188,16 +177,14 @@ fn delta_starts_from_accepted_offsets() {
     let plan = plan_offsets(
         &marks(&[(0, 0, 11), (1, 0, 4)]),
         Some(&accepted(&[(0, 8), (1, 4)])),
-        false,
     )
     .expect("дельта");
-    assert_eq!(plan.kind, BatchKind::Delta);
     assert_eq!(plan.offsets, BTreeMap::from([(0, (8, 11)), (1, (4, 4))]));
 }
 
 #[test]
 fn retention_gap_stops_the_entry() {
-    let err = plan_offsets(&marks(&[(0, 20, 40)]), Some(&accepted(&[(0, 8)])), true).unwrap_err();
+    let err = plan_offsets(&marks(&[(0, 20, 40)]), Some(&accepted(&[(0, 8)]))).unwrap_err();
     let text = format!("{err:#}");
     assert!(text.contains("ретеншеном"), "{text}");
     assert!(text.contains("8"), "{text}");
@@ -205,49 +192,36 @@ fn retention_gap_stops_the_entry() {
 
 #[test]
 fn offset_beyond_end_stops_the_entry() {
-    let err = plan_offsets(&marks(&[(0, 0, 3)]), Some(&accepted(&[(0, 10)])), true).unwrap_err();
+    let err = plan_offsets(&marks(&[(0, 0, 3)]), Some(&accepted(&[(0, 10)]))).unwrap_err();
     let text = format!("{err:#}");
     assert!(text.contains("за концом журнала"), "{text}");
 }
 
 #[test]
 fn lost_partition_stops_the_entry() {
-    let err = plan_offsets(
-        &marks(&[(0, 0, 3)]),
-        Some(&accepted(&[(0, 3), (1, 7)])),
-        true,
-    )
-    .unwrap_err();
+    let err = plan_offsets(&marks(&[(0, 0, 3)]), Some(&accepted(&[(0, 3), (1, 7)]))).unwrap_err();
     let text = format!("{err:#}");
     assert!(text.contains("партиция 1"), "{text}");
 }
 
 #[test]
 fn new_partition_is_read_from_the_start() {
-    let plan = plan_offsets(
-        &marks(&[(0, 0, 3), (1, 0, 2)]),
-        Some(&accepted(&[(0, 3)])),
-        false,
-    )
-    .expect("новая партиция");
+    let plan = plan_offsets(&marks(&[(0, 0, 3), (1, 0, 2)]), Some(&accepted(&[(0, 3)])))
+        .expect("новая партиция");
     assert_eq!(plan.offsets, BTreeMap::from([(0, (3, 3)), (1, (0, 2))]));
 }
 
 #[test]
 fn new_partition_without_log_start_stops_the_entry() {
-    let err = plan_offsets(
-        &marks(&[(0, 0, 3), (1, 5, 9)]),
-        Some(&accepted(&[(0, 3)])),
-        false,
-    )
-    .unwrap_err();
+    let err =
+        plan_offsets(&marks(&[(0, 0, 3), (1, 5, 9)]), Some(&accepted(&[(0, 3)]))).unwrap_err();
     let text = format!("{err:#}");
     assert!(text.contains("новая партиция 1"), "{text}");
 }
 
 #[test]
 fn missing_topic_stops_the_entry() {
-    assert!(plan_offsets(&Watermarks::new(), None, true).is_err());
+    assert!(plan_offsets(&Watermarks::new(), None).is_err());
 }
 
 // ---------------------------------------------------------------------------
@@ -315,7 +289,7 @@ fn log_end_above_the_boundary_closes_the_hole() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn snapshot_reads_all_partitions_including_empty() {
+fn first_delta_reads_all_partitions_including_empty() {
     let cluster = MockCluster::new(1).expect("mock");
     let brokers = cluster.bootstrap_servers();
     cluster.create_topic("orders", 3, 1).expect("тема");
@@ -327,10 +301,9 @@ fn snapshot_reads_all_partitions_including_empty() {
     );
     produce(&brokers, "orders", 2, &[Some(&body(3, 30))]);
 
-    let mut src = source(&brokers, "orders", true, 1000);
+    let mut src = source(&brokers, "orders", 1000);
     assert_eq!(src.window_scope(), WindowScope::All);
     let plan = src.plan(None).expect("план");
-    assert_eq!(plan.kind, BatchKind::Snapshot);
     assert_eq!(
         plan.offsets,
         BTreeMap::from([(0, (0, 2)), (1, (0, 0)), (2, (0, 1))])
@@ -368,7 +341,7 @@ fn accepted_range_of_repeats_is_not_reread() {
         ],
     );
 
-    let mut src = source(&brokers, "events", false, 1000);
+    let mut src = source(&brokers, "events", 1000);
     let plan = src.plan(Some(&accepted(&[(0, 8)]))).expect("план");
     assert_eq!(plan.offsets, BTreeMap::from([(0, (8, 11))]));
     let mut sink = Collect::default();
@@ -399,7 +372,7 @@ fn revision_comes_from_the_message_not_from_the_offset() {
         &[Some(&body(7, 50)), Some(&body(7, 12)), Some(&body(7, 99))],
     );
 
-    let mut src = source(&brokers, "rev", true, 1000);
+    let mut src = source(&brokers, "rev", 1000);
     let plan = src.plan(None).expect("план");
     let mut sink = Collect::default();
     let bounds = src.read(&plan, &mut sink).expect("чтение");
@@ -416,7 +389,7 @@ fn pages_follow_read_size() {
     let refs: Vec<Option<&str>> = msgs.iter().map(|s| s.as_deref()).collect();
     produce(&brokers, "pages", 0, &refs);
 
-    let mut src = source(&brokers, "pages", true, 2);
+    let mut src = source(&brokers, "pages", 2);
     let plan = src.plan(None).expect("план");
     let mut sink = Collect::default();
     let bounds = src.read(&plan, &mut sink).expect("чтение");
@@ -434,7 +407,7 @@ fn stop_from_the_sink_keeps_the_position() {
     let refs: Vec<Option<&str>> = msgs.iter().map(|s| s.as_deref()).collect();
     produce(&brokers, "stop", 0, &refs);
 
-    let mut src = source(&brokers, "stop", true, 2);
+    let mut src = source(&brokers, "stop", 2);
     let plan = src.plan(None).expect("план");
     let mut sink = Collect {
         stop_after_pages: Some(1),
@@ -453,7 +426,7 @@ fn empty_value_is_an_explicit_error() {
     cluster.create_topic("tomb", 1, 1).expect("тема");
     produce(&brokers, "tomb", 0, &[Some(&body(1, 1)), None]);
 
-    let mut src = source(&brokers, "tomb", true, 1000);
+    let mut src = source(&brokers, "tomb", 1000);
     let plan = src.plan(None).expect("план");
     let mut sink = Collect::default();
     let err = src.read(&plan, &mut sink).unwrap_err();
@@ -469,7 +442,7 @@ fn broken_json_points_at_partition_and_offset() {
     cluster.create_topic("broken", 1, 1).expect("тема");
     produce(&brokers, "broken", 0, &[Some(&body(1, 1)), Some("{oops")]);
 
-    let mut src = source(&brokers, "broken", true, 1000);
+    let mut src = source(&brokers, "broken", 1000);
     let plan = src.plan(None).expect("план");
     let mut sink = Collect::default();
     let err = src.read(&plan, &mut sink).unwrap_err();
@@ -485,7 +458,7 @@ fn record_without_revision_is_rejected() {
     cluster.create_topic("norev", 1, 1).expect("тема");
     produce(&brokers, "norev", 0, &[Some(r#"{"id":1,"amount":5}"#)]);
 
-    let mut src = source(&brokers, "norev", true, 1000);
+    let mut src = source(&brokers, "norev", 1000);
     let plan = src.plan(None).expect("план");
     let mut sink = Collect::default();
     let err = src.read(&plan, &mut sink).unwrap_err();
@@ -506,7 +479,7 @@ fn upper_bound_is_fixed_once() {
         &[Some(&body(1, 1)), Some(&body(2, 2))],
     );
 
-    let mut src = source(&brokers, "fixed", true, 1000);
+    let mut src = source(&brokers, "fixed", 1000);
     let plan = src.plan(None).expect("план");
     assert_eq!(plan.offsets, BTreeMap::from([(0, (0, 2))]));
     produce(&brokers, "fixed", 0, &[Some(&body(3, 3))]);
@@ -533,7 +506,7 @@ fn offsets_come_only_from_the_accepted_position() {
         &[Some(&body(1, 1)), Some(&body(2, 2))],
     );
 
-    let mut src = source(&brokers, "nogroup", true, 1000);
+    let mut src = source(&brokers, "nogroup", 1000);
     let plan = src.plan(None).expect("план");
     let mut sink = Collect::default();
     src.read(&plan, &mut sink).expect("чтение");
@@ -558,7 +531,7 @@ fn truncation_between_plan_and_read_stops_the_entry() {
     let refs: Vec<Option<&str>> = msgs.iter().map(|s| s.as_deref()).collect();
     produce(&brokers, "cut", 0, &refs);
 
-    let mut src = source(&brokers, "cut", true, 1000);
+    let mut src = source(&brokers, "cut", 1000);
     // Граница из прошлого плана: тогда high был 11.
     let plan = Plan {
         offsets: BTreeMap::from([(0, (8, 11))]),
@@ -577,7 +550,7 @@ fn truncation_between_plan_and_read_stops_the_entry() {
 #[test]
 fn deadline_stops_a_stalled_read() {
     let brokers = silent_broker();
-    let mut src = KafkaSource::connect(&job("slow", true, 1000), &brokers)
+    let mut src = KafkaSource::connect(&job("slow", 1000), &brokers)
         .expect("клиент")
         .with_timeouts(Duration::from_secs(1), Duration::from_secs(1));
     let plan = Plan {
@@ -607,7 +580,7 @@ fn read_error_from_the_broker_reports_unread_partitions() {
     cluster.create_topic("oor", 1, 1).expect("тема");
     produce(&brokers, "oor", 0, &[Some(&body(1, 1)), Some(&body(2, 2))]);
 
-    let mut src = source(&brokers, "oor", true, 1000);
+    let mut src = source(&brokers, "oor", 1000);
     // Смещение за концом журнала: `auto.offset.reset = error`, прыжка на конец нет.
     let plan = Plan {
         offsets: BTreeMap::from([(0, (50, 60))]),
@@ -647,7 +620,7 @@ fn empty_partition_below_the_boundary_stops_the_entry() {
     cluster.create_topic("stall", 2, 1).expect("тема");
     produce(&brokers, "stall", 0, &[Some(&body(1, 1))]);
 
-    let mut src = source(&brokers, "stall", true, 1000);
+    let mut src = source(&brokers, "stall", 1000);
     let plan = src.plan(None).expect("план");
     assert_eq!(
         plan.offsets,
@@ -668,7 +641,7 @@ fn empty_partition_below_the_boundary_stops_the_entry() {
 fn unreachable_broker_fails_within_the_timeout() {
     // Изолированный брокер, который не отвечает: внешних систем тест не трогает.
     let brokers = silent_broker();
-    let mut src = KafkaSource::connect(&job("gone", true, 1000), &brokers)
+    let mut src = KafkaSource::connect(&job("gone", 1000), &brokers)
         .expect("клиент")
         .with_timeouts(Duration::from_secs(1), Duration::from_secs(1));
     let started = std::time::Instant::now();
@@ -705,10 +678,9 @@ fn real_broker_roundtrip() {
         &[Some(&body(1, 10)), Some(&body(2, 20)), Some(&body(1, 30))],
     );
 
-    let mut src = source(&brokers, &topic, true, 1000);
+    let mut src = source(&brokers, &topic, 1000);
     let marks = src.watermarks().expect("границы темы");
     let plan = src.plan(None).expect("план");
-    assert_eq!(plan.kind, BatchKind::Snapshot);
     let mut sink = Collect::default();
     let bounds = src.read(&plan, &mut sink).expect("чтение");
     assert!(bounds.complete, "границы темы: {marks:?}");
@@ -718,7 +690,6 @@ fn real_broker_roundtrip() {
     let pos = Position {
         offsets: bounds.offsets.clone(),
         batches: 1,
-        snapshot_done: true,
         ..Position::default()
     };
     let plan2 = src.plan(Some(&pos)).expect("план 2");
@@ -769,7 +740,7 @@ impl Cli {
         };
         let lua = format!(
             "return {{ [\"raw.EVENTS\"] = sync.kafka(\"events\"):topic(\"{topic}\")\
-             :initial_snapshot():batch {{ read = 1000, write = 10 }} }}"
+             :batch {{ read = 1000, write = 10 }} }}"
         );
         let contracts = serde_json::json!({ "entries": { "raw.EVENTS": {
             "generation": 0,
@@ -814,7 +785,7 @@ impl Cli {
     }
 }
 
-/// README §3 и `docs/incremental.md`: начальный снимок, затем диапазон [8, 11)
+/// README §3 и `docs/incremental.md`: первая дельта, затем диапазон [8, 11)
 /// из одних повторов. Движение смещений обязано дать ровно одну пустую дельту
 /// с одной пустой зарегистрированной частью и позицией 11. Третий запуск при
 /// том же конце журнала поставки не создаёт.
@@ -829,12 +800,20 @@ fn cli_empty_delta_for_repeats_moves_offsets() {
 
     let cli = Cli::new(&brokers, "cli");
 
-    // 1. Начальный снимок: восемь состояний V1, части всех объявленных ветвей.
-    let snapshot = cli.run();
-    assert_eq!(snapshot.code, 0, "stderr:\n{}", snapshot.err);
-    snapshot.has("read=8 repeated=0 new=8 rejected=0");
-    snapshot.has("принято, всего принято поставок 1");
-    assert_eq!(cli.json("accepted.json")["position"]["offsets"]["0"], 8);
+    // 1. Первая дельта содержит только восемь состояний V1.
+    let first = cli.run();
+    assert_eq!(first.code, 0, "stderr:\n{}", first.err);
+    first.has("read=8 repeated=0 new=8 rejected=0");
+    first.has("принято, всего принято поставок 1");
+    assert_eq!(cli.json("checkpoint.json")["position"]["offsets"]["0"], 8);
+
+    assert_eq!(
+        cli.json("batches/1/batch.json")["parts"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
 
     // 2. Диапазон [8, 11): только повторы уже принятых пар.
     produce(
@@ -852,18 +831,18 @@ fn cli_empty_delta_for_repeats_moves_offsets() {
     delta.has("read=3 repeated=3 new=0 rejected=0 blocks=0 []");
     delta.has("принято, всего принято поставок 2");
 
-    let accepted = cli.json("accepted.json");
+    let accepted = cli.json("checkpoint.json");
     assert_eq!(accepted["position"]["offsets"]["0"], 11);
     assert_eq!(
-        accepted["batches"],
+        cli.json("published.json")["batches"],
         serde_json::json!(["1", "2"]),
-        "ровно две принятые поставки: снимок и одна пустая дельта"
+        "ровно две принятые поставки: первая и пустая дельты"
     );
 
     // Пустая дельта: одна зарегистрированная часть без строк и без блоков.
     let batch = cli.json("batches/2/batch.json");
-    assert_eq!(batch["kind"], "delta");
-    assert_eq!(batch["position"]["offsets"]["0"], 11);
+    assert!(batch.get("kind").is_none());
+    assert!(batch.get("position").is_none());
     assert_eq!(batch["pairs"], serde_json::json!([]));
     let parts = batch["parts"].as_array().expect("части поставки");
     assert_eq!(parts.len(), 1, "ожидалась одна пустая часть: {parts:?}");
@@ -875,16 +854,31 @@ fn cli_empty_delta_for_repeats_moves_offsets() {
     assert_eq!(again.code, 0, "stderr:\n{}", again.err);
     again.has("read=0 repeated=0 new=0 rejected=0 blocks=0 []");
     again.has("без поставки, позиция сохранена, всего принято поставок 2");
-    assert_eq!(cli.json("accepted.json")["position"]["offsets"]["0"], 11);
+    assert_eq!(cli.json("checkpoint.json")["position"]["offsets"]["0"], 11);
     assert_eq!(
-        cli.json("accepted.json")["batches"],
+        cli.json("published.json")["batches"],
         serde_json::json!(["1", "2"])
     );
+    // Потеря позиции. Восстанавливаем смещения через полную сверку от нуля.
+    std::fs::remove_file(
+        cli.state
+            .path()
+            .join("entries/raw.EVENTS/g0/checkpoint.json"),
+    )
+    .unwrap();
+    let replay = cli.run();
+    assert_eq!(replay.code, 0, "{}", replay.err);
+    replay.has("read=11 repeated=11 new=0 rejected=0");
+    assert_eq!(
+        cli.json("batches/3/batch.json")["pairs"],
+        serde_json::json!([])
+    );
+    assert_eq!(cli.json("checkpoint.json")["position"]["offsets"]["0"], 11);
 }
 
 #[test]
 fn overlap_is_rejected_for_kafka() {
-    let mut j = job("any", true, 1000);
+    let mut j = job("any", 1000);
     j.mode = Mode::Incremental {
         overlap: typeql_sync::model::Overlap::Num(5),
         upper: typeql_sync::model::Upper::Max,

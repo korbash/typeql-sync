@@ -120,7 +120,7 @@ fn contracts(entries: &[&str]) -> serde_json::Value {
 /// Простой конфиг одного входа на JSONL.
 fn one_entry(entry: &str, file: &str) -> String {
     format!(
-        "return {{ [\"{entry}\"] = sync.json(\"{file}\"):full():batch {{ read = 2, write = 10 }} }}"
+        "return {{ [\"{entry}\"] = sync.json(\"{file}\"):incremental {{ overlap = 100 }}:batch {{ read = 2, write = 10 }} }}"
     )
 }
 
@@ -146,7 +146,7 @@ fn пример_проходит_и_повторяется() {
     first.has("read=8 repeated=1 new=7 rejected=0 blocks=5 [v0=1 v1=3 v2=3]");
     first.has("принято, всего принято поставок 1");
 
-    // Полное чтение того же файла: все пары уже приняты, новых состояний нет,
+    // Повторное чтение того же окна: все пары уже приняты, новых состояний нет,
     // границы не сдвинулись — поставки нет, позиция сохранена.
     let second = cli(&dir, state.path(), &["raw.ORDERS"]);
     second.code(0);
@@ -267,7 +267,7 @@ fn перекрытие_в_секундах_доставляет_позднюю_
     let on_bound_late = r#"{"id": 2, "revision": "2026-12-16T10:14:58Z", "amount": 20}"#;
     let at_next_h = r#"{"id": 7, "revision": "2026-12-16T10:30:00Z", "amount": 70}"#;
 
-    // Первый опрос: начальный снимок, H = 10:15:00, сохранённая B = 10:14:58.
+    // Первый опрос: первая дельта, H = 10:15:00, сохранённая B = 10:14:58.
     case.rows("rows.jsonl", &[early, on_bound_big, at_h]);
     case.run(&["raw.T"])
         .code(0)

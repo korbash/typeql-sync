@@ -14,9 +14,10 @@ struct Args {
     all: bool,
     state: PathBuf,
     accepted: bool,
+    recovery: Option<engine::Recovery>,
 }
 
-/// Каталог локального состояния TypeQL по умолчанию.
+/// Каталог позиции загрузчика и локальных имитаций по умолчанию.
 const DEFAULT_STATE: &str = ".typeql-sync";
 
 fn usage() -> String {
@@ -25,15 +26,20 @@ fn usage() -> String {
 
 использование:
   typeql-sync <config.lua> <вход> [--state <каталог>]
+  typeql-sync recover cold <config.lua> <вход> --confirm-same-source [--state <каталог>]
+  typeql-sync recover retry <config.lua> <вход> [--state <каталог>]
+  typeql-sync recover discard <config.lua> <вход> --confirm-cleared N [--state <каталог>]
+  --confirm-cleared N   оператор проверил отсутствие публикации и незавершённых
+                        операций, строки N убраны разрешённой процедурой
   typeql-sync <config.lua> --all  [--state <каталог>]
   typeql-sync <config.lua> <вход|--all> --accepted [--state <каталог>]
-  typeql-sync publish --port <порт> --manifest <файл.json> [--timeout <сек>] [--check-replay]
+  typeql-sync publish [--port <порт>] --manifest <файл.json> [--timeout <сек>] [--check-replay]
 
   <config.lua>  описание заданий; контракты ветвей берутся из <config>.contracts.json
   <вход>        адрес входа из конфигурации, например raw.ORDERS
   --all         опросить все входы конфигурации, каждый независимо
-  --state       каталог локального сервиса TypeQL (по умолчанию {DEFAULT_STATE})
-  --accepted    только чтение: строка JSON на каждую принятую поставку входа в
+  --state       каталог позиции и локальных имитаций (по умолчанию {DEFAULT_STATE})
+  --accepted    только чтение: строка JSON на каждую публикацию имитации в
                 поколении его контракта (entry, generation, attempt_id,
                 batch_id, rows, blocks). Источник не опрашивается, состояние
                 не меняется, данные и секреты не выводятся
@@ -50,13 +56,15 @@ fn publish_usage() -> String {
     "typeql-sync publish — публикация одного готового черновика батча
 
 использование:
-  typeql-sync publish --port <порт> --manifest <файл.json>
-                      [--timeout <секунды>] [--check-replay] [--respond-async] [--progress]
+  typeql-sync publish [--port <порт>] --manifest <файл.json>
+                      [--timeout <секунды>] [--expected-hash <hex>] [--check-replay]
+                      [--respond-async] [--progress]
 
-  --port           порт TypeQL Server на 127.0.0.1
+  --port           порт на 127.0.0.1, без флага используется TYPEQL_SYNC_SERVER_URL
   --manifest       готовый неизменяемый манифест поставки
   --timeout        срок в секундах, 1..600 (по умолчанию 600): в синхронном режиме
                    на каждый запрос, в асинхронном — общий на готовность, опрос и повтор
+  --expected-hash  ожидаемый общий content_hash (64 строчных hex)
   --check-replay   после сверенного успеха повторить тот же запрос и сверить квитанцию
   --respond-async  разрешить серверу ответить 202 и дочитать исход опросом операции;
                    по умолчанию ответ синхронный
@@ -78,12 +86,19 @@ fn publish_main(argv: Vec<String>) -> Result<()> {
     let mut port: Option<u16> = None;
     let mut manifest: Option<PathBuf> = None;
     let mut timeout = publish::DEFAULT_TIMEOUT;
+    let mut expected_hash = None;
     let mut check_replay = false;
     let mut respond_async = false;
     let mut progress = false;
     let mut it = argv.into_iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
+            "--expected-hash" => {
+                expected_hash = Some(
+                    it.next()
+                        .ok_or_else(|| anyhow::anyhow!("--expected-hash без значения"))?,
+                )
+            }
             "--check-replay" => check_replay = true,
             "--respond-async" => respond_async = true,
             "--progress" => progress = true,
@@ -123,6 +138,7 @@ fn publish_main(argv: Vec<String>) -> Result<()> {
             ),
         }
     }
+    let port = port.or_else(|| std::env::var_os("TYPEQL_SYNC_SERVER_URL").map(|_| 0));
     let port = port.ok_or_else(|| anyhow::anyhow!("не задан --port\n{}", publish_usage()))?;
     let manifest =
         manifest.ok_or_else(|| anyhow::anyhow!("не задан --manifest\n{}", publish_usage()))?;
@@ -133,7 +149,7 @@ fn publish_main(argv: Vec<String>) -> Result<()> {
         check_replay,
         respond_async,
     };
-    let receipt = publish::publish_with_progress(&options, progress)?;
+    let receipt = publish::publish_checked(&options, progress, expected_hash.as_deref())?;
     // Только квитанция сервера: пригодна для автоматической обработки.
     println!("{}", serde_json::to_string(&receipt)?);
     Ok(())
@@ -150,9 +166,28 @@ fn parse_args() -> Result<Args> {
     let mut all = false;
     let mut accepted = false;
     let mut state: Option<PathBuf> = None;
-    let mut it = std::env::args().skip(1);
+    let mut it = std::env::args().skip(1).peekable();
+    let mut same_source = false;
+    let mut confirmed = None;
+    let action = if it.peek().is_some_and(|v| v == "recover") {
+        it.next();
+        Some(
+            it.next()
+                .ok_or_else(|| anyhow::anyhow!("укажите retry или discard"))?,
+        )
+    } else {
+        None
+    };
     while let Some(arg) = it.next() {
         match arg.as_str() {
+            "--confirm-same-source" if !same_source => same_source = true,
+            "--confirm-cleared" if confirmed.is_none() => {
+                confirmed = Some(
+                    it.next()
+                        .ok_or_else(|| anyhow::anyhow!("требуется номер поставки"))?
+                        .parse::<u64>()?,
+                );
+            }
             "--all" => all = true,
             "--accepted" => accepted = true,
             "--state" => {
@@ -176,7 +211,23 @@ fn parse_args() -> Result<Args> {
     if all == entry.is_some() {
         bail!("укажите либо один вход, либо --all\n{}", usage());
     }
+    if same_source && action.as_deref() != Some("cold") {
+        bail!("--confirm-same-source только для recover cold")
+    }
+    let recovery = match (action.as_deref(), confirmed) {
+        (Some("cold"), None) if same_source && !all && !accepted => Some(engine::Recovery::Cold),
+        (None, None) => None,
+        (Some("retry"), None) if !all && !accepted => Some(engine::Recovery::Retry),
+        (Some("discard"), Some(n)) if n > 0 && !all && !accepted => {
+            Some(engine::Recovery::DiscardCleared(n))
+        }
+        _ => bail!(
+            "нужен один вход и retry, cold --confirm-same-source или discard --confirm-cleared N после проверки оператором\n{}",
+            usage()
+        ),
+    };
     Ok(Args {
+        recovery,
         config,
         entry,
         all,
@@ -227,18 +278,22 @@ fn real_main() -> Result<()> {
     };
 
     if args.accepted {
+        if jobs
+            .iter()
+            .any(|j| matches!(j.target, Target::Snowflake { .. }))
+        {
+            bail!("--accepted доступен только для локальной имитации")
+        }
         return report_accepted(&args.state, &contracts, &jobs);
     }
 
-    let tq = local::Local::open(&args.state, contracts)?;
-
     let mut failed = false;
-    for (entry, result) in engine::run_all(&tq, &jobs) {
+    for (entry, result) in
+        engine::run_configured_action(&args.state, &contracts, &jobs, args.recovery)
+    {
         match result {
             Ok(rep) => {
                 let state = match &rep.outcome {
-                    // `batches` — счётчик принятых поставок, а не физический номер
-                    // батча: отклонённая публикация его не увеличивает.
                     Outcome::Accepted(p) if rep.skipped => {
                         format!(
                             "без поставки, позиция сохранена, всего принято поставок {}",
@@ -257,7 +312,12 @@ fn real_main() -> Result<()> {
                         format!("отказ попытки {attempt_id}: {reason}")
                     }
                 };
-                println!("{entry}: {} | {state}", rep.stats.line());
+                let label = match &cfg.job(&entry)?.target {
+                    Target::Snowflake { .. } => "TypeQL",
+                    Target::ClickHouse { .. } => "ClickHouse staging, локальная имитация",
+                    Target::Local => "локальная имитация",
+                };
+                println!("{entry}: {} | {label}: {state}", rep.stats.line());
             }
             Err(e) => {
                 failed = true;

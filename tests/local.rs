@@ -1,8 +1,5 @@
-//! Прямые проверки локального сервиса поставки (`local::Local`) без движка:
-//! рестарт после опубликованного `finish` с потерянным ответом, отказ одной
-//! ветви снимка, ожидание долгой проверки, запрет второй публикации до исхода,
-//! смешение типов `id` и блокировка двух писателей. Только синтетика.
-
+//! Прямые проверки имитаций хранилища и сервера без движка.
+//! Публикация сама по себе не имеет доступа к позиции загрузчика.
 use std::path::Path;
 
 use typeql_sync::local::{self, Local};
@@ -11,7 +8,7 @@ use typeql_sync::physical;
 
 const ENTRY: &str = "raw.ORDERS";
 
-/// Один вход, две объявленные ветви: снимок обязан покрыть обе.
+/// Один вход, две объявленные ветви.
 fn contracts() -> Contracts {
     let branch = |v: i64, table: &str| {
         serde_json::json!({
@@ -26,44 +23,21 @@ fn contracts() -> Contracts {
 }
 
 fn open(state: &Path) -> Local {
-    Local::open(state, contracts()).expect("локальный TypeQL")
+    Local::open(state, contracts()).expect("локальная имитация")
 }
 
-fn window(tq: &Local) -> Window {
-    tq.overlap(&OverlapRequest {
-        entry: ENTRY.to_string(),
-        generation: None,
-        scope: WindowScope::All,
-    })
-    .expect("окно входа")
-}
-
-fn position(h: i64) -> Position {
-    Position {
-        b: Some(Revision::Int(h)),
-        h: Some(Revision::Int(h)),
-        ..Position::default()
-    }
-}
-
-/// Полный снимок обеих ветвей: ветвь 1 получает указанные состояния, ветвь 2 —
-/// пустую часть. Возвращает идентификатор попытки и исход `finish`.
-fn publish_snapshot(
-    tq: &Local,
-    expected: Option<Position>,
-    rows: &[(Id, i64)],
-    h: i64,
-) -> (String, anyhow::Result<Outcome>) {
-    let prepared = match tq.prepare(&PrepareRequest {
-        entry: ENTRY.to_string(),
+fn start(tq: &Local, number: u64) -> anyhow::Result<Prepared> {
+    tq.input().begin(&PrepareRequest {
+        entry: ENTRY.into(),
         generation: 0,
-        expected,
+        batch_id: number,
+        batch_revision: None,
         branches: vec![1, 2],
-    }) {
-        Ok(p) => p,
-        // Отказ в черновике — такой же исход попытки для вызывающего.
-        Err(e) => return (String::new(), Err(e)),
-    };
+    })
+}
+
+fn draft(tq: &Local, number: u64, rows: &[(Id, i64)]) -> PublishRequest {
+    let prepared = start(tq, number).unwrap();
     let mut parts = Vec::new();
     for schema in &prepared.formats {
         let blocks: Vec<PartBlock> = if schema.version == 1 && !rows.is_empty() {
@@ -83,364 +57,398 @@ fn publish_snapshot(
             Vec::new()
         };
         for block in &blocks {
-            tq.write_part(&prepared.attempt_id, block)
+            tq.input()
+                .write_part(&prepared.attempt_id, block)
                 .expect("блок записан");
         }
         parts.push(physical::part_summary(schema, &blocks).expect("сводка части"));
     }
-    let out = tq.finish(&FinishRequest {
-        attempt_id: prepared.attempt_id.clone(),
-        kind: BatchKind::Snapshot,
-        parts,
-        position: position(h),
-    });
-    (prepared.attempt_id, out)
-}
 
-/// Только черновик, без публикации.
-fn start(tq: &Local, expected: Option<Position>) -> anyhow::Result<Prepared> {
-    tq.prepare(&PrepareRequest {
-        entry: ENTRY.to_string(),
-        generation: 0,
-        expected,
-        branches: vec![1, 2],
-    })
-}
-
-/// Может ли другой процесс взять вход.
-fn entry_is_free(state: &Path) -> bool {
-    open(state)
-        .overlap(&OverlapRequest {
-            entry: ENTRY.to_string(),
-            generation: None,
-            scope: WindowScope::All,
-        })
-        .is_ok()
+    PublishRequest::new(ENTRY, 0, number, prepared.attempt_id, parts).unwrap()
 }
 
 fn ids(rows: &[(i64, i64)]) -> Vec<(Id, i64)> {
     rows.iter().map(|(id, r)| (Id::Int(*id), *r)).collect()
 }
 
-/// Рестарт после опубликованного `finish` с потерянным ответом: попытка видна в
-/// `overlap`, новая публикация до исхода запрещена, исход даёт `status`, а
-/// следующая поставка получает новый номер и старую не переписывает.
-#[test]
-fn lost_response_is_resolved_by_status_after_restart() {
-    let dir = tempfile::tempdir().expect("временный каталог");
-    let state = dir.path().join("state");
+fn published(tq: &Local, req: &PublishRequest) -> typeql_sync::protocol::Receipt {
+    let Publication::Published(receipt) = tq.publisher().post(req).unwrap() else {
+        panic!("нет квитанции")
+    };
+    typeql_sync::protocol::check_receipt(&receipt, &req.manifest).unwrap();
+    receipt
+}
 
-    let tq = open(&state).with_faults(
+#[test]
+fn lost_response_is_resolved_by_same_post_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let tq = open(dir.path()).with_faults(
         ENTRY,
         Faults {
             drop_response: true,
-            ..Faults::default()
+            ..Default::default()
         },
     );
-    let (attempt, out) = publish_snapshot(&tq, None, &ids(&[(1, 10), (2, 20)]), 20);
-    let err = format!("{:#}", out.expect_err("ответ потерян"));
-    assert!(err.contains("связь потеряна"), "{err}");
-    assert!(
-        local::position(&state, ENTRY).expect("позиция").is_none(),
-        "прогресс не опережает приём"
-    );
-    drop(tq); // рестарт процесса: блокировка входа снята
-
-    let tq = open(&state);
-    let w = window(&tq);
-    let pending = w
-        .pending
-        .expect("незавершённая попытка видна после рестарта");
-    assert_eq!(pending.attempt_id, attempt);
-    assert!(pending.published, "манифест был опубликован");
-    assert!(w.position.is_none(), "позиция ещё не принята");
-
-    // До выяснения исхода новая поставка того же входа не начинается.
-    let blocked = publish_snapshot(&tq, None, &ids(&[(3, 30)]), 30)
-        .1
-        .expect_err("вторая публикация до исхода запрещена");
-    let text = format!("{blocked:#}");
-    assert!(text.contains("status"), "{text}");
-
-    let accepted = match tq.status(&attempt).expect("исход по идентификатору")
-    {
-        Outcome::Accepted(p) => p,
-        other => panic!("ожидался приём: {other:?}"),
-    };
-    assert_eq!(accepted.batches, 1);
-    // Повторный status ничего не публикует заново.
-    assert_eq!(
-        tq.status(&attempt).expect("повтор"),
-        Outcome::Accepted(accepted.clone())
-    );
-    assert_eq!(local::accepted(&state, ENTRY).expect("пары").len(), 2);
-    assert!(
-        window(&tq).pending.is_none(),
-        "исход выдан, попытка закрыта"
-    );
-
-    // Новая поставка — новый номер, принятая остаётся неизменной.
-    let (_, out) = publish_snapshot(&tq, Some(accepted), &ids(&[(1, 10), (2, 20), (3, 30)]), 30);
-    match out.expect("вторая поставка") {
-        Outcome::Accepted(p) => assert_eq!(p.batches, 2),
-        other => panic!("ожидался приём: {other:?}"),
-    }
-    assert_eq!(local::accepted(&state, ENTRY).expect("пары").len(), 5);
+    let req = draft(&tq, 1, &ids(&[(1, 10), (1, 20)]));
+    let bytes = serde_json::to_vec(&req.manifest).unwrap();
+    assert!(tq.publisher().post(&req).is_err());
+    assert!(local::position(dir.path(), ENTRY).unwrap().is_none());
+    drop(tq);
+    let tq = open(dir.path());
+    let receipt = published(&tq, &req);
+    assert_eq!(receipt, published(&tq, &req));
+    assert_eq!(receipt.batch_id, 1);
+    assert_eq!(bytes, serde_json::to_vec(&req.manifest).unwrap());
+    assert!(tq.input().abort(&req.attempt_id).is_err());
+    let mut wrong = req.clone();
+    wrong.manifest.batch_id = 2;
+    assert!(matches!(
+        tq.publisher().post(&wrong).unwrap(),
+        Publication::Refused(Refusal::Conflict(_))
+    ));
+    assert_eq!(local::accepted(dir.path(), ENTRY).unwrap().len(), 2);
+    let next = draft(&tq, 2, &ids(&[(2, 30)]));
+    assert_eq!(published(&tq, &next).batch_id, 2);
+    assert_eq!(local::accepted(dir.path(), ENTRY).unwrap().len(), 3);
 }
 
-/// Отказ одной из двух ветвей отклоняет весь снимок: позиции нет, пар нет.
 #[test]
-fn rejected_branch_rejects_whole_snapshot() {
-    let dir = tempfile::tempdir().expect("временный каталог");
-    let state = dir.path().join("state");
-    let tq = open(&state).with_faults(
+fn equal_duplicate_is_rejected_inside_first_delta_and_against_published_prefix() {
+    for inside in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let tq = open(dir.path());
+        let pair = (1, 10);
+        if !inside {
+            let req = draft(&tq, 1, &ids(&[pair]));
+            published(&tq, &req);
+        }
+        let req = if inside {
+            draft(&tq, 1, &ids(&[pair, pair]))
+        } else {
+            draft(&tq, 2, &ids(&[pair]))
+        };
+        let reply = tq.publisher().post(&req).unwrap();
+        if inside {
+            assert!(
+                matches!(reply,Publication::Refused(Refusal::RepeatedInBatch(p)) if p == Pair::new(Id::Int(1), Revision::Int(10)))
+            );
+        } else {
+            assert!(matches!(reply, Publication::Refused(Refusal::Duplicate(_))));
+        }
+        assert_eq!(
+            local::accepted(dir.path(), ENTRY).unwrap().len(),
+            usize::from(!inside)
+        );
+    }
+}
+
+#[test]
+fn rejected_branch_rejects_whole_delta() {
+    let dir = tempfile::tempdir().unwrap();
+    let tq = open(dir.path()).with_faults(
         ENTRY,
         Faults {
             reject_version: Some(2),
-            ..Faults::default()
+            ..Default::default()
         },
     );
-
-    let (attempt, out) = publish_snapshot(&tq, None, &ids(&[(1, 10)]), 10);
-    match out.expect("исход получен") {
-        Outcome::Rejected { attempt_id, reason } => {
-            assert_eq!(attempt_id, attempt);
-            assert!(reason.contains("ветви 2"), "{reason}");
-        }
-        other => panic!("ожидался отказ: {other:?}"),
-    }
-    assert!(local::position(&state, ENTRY).expect("позиция").is_none());
-    assert!(local::accepted(&state, ENTRY).expect("пары").is_empty());
+    let req = draft(&tq, 1, &ids(&[(1, 10)]));
+    assert!(
+        matches!(tq.publisher().post(&req).unwrap(),Publication::Refused(Refusal::Rejected(reason)) if reason.contains("ветви 2"))
+    );
+    assert!(local::position(dir.path(), ENTRY).unwrap().is_none());
+    assert!(local::accepted(dir.path(), ENTRY).unwrap().is_empty());
 }
 
-/// Долгая проверка: пока исход неизвестен, позиция стоит, а новый `prepare`
-/// того же входа запрещён.
 #[test]
 fn slow_check_holds_position_and_blocks_next_batch() {
-    let dir = tempfile::tempdir().expect("временный каталог");
-    let state = dir.path().join("state");
-    let tq = open(&state).with_faults(
+    let dir = tempfile::tempdir().unwrap();
+    let tq = open(dir.path()).with_faults(
         ENTRY,
         Faults {
             slow_check: 2,
-            ..Faults::default()
+            ..Default::default()
         },
     );
-
-    let (attempt, out) = publish_snapshot(&tq, None, &ids(&[(1, 10)]), 10);
-    assert_eq!(
-        out.expect("проверка начата"),
-        Outcome::Checking {
-            attempt_id: attempt.clone()
-        }
-    );
+    let req = draft(&tq, 1, &ids(&[(1, 10)]));
+    let Publication::Checking { operation_id } = tq.publisher().post(&req).unwrap() else {
+        panic!()
+    };
+    assert!(matches!(
+        tq.publisher().poll(&req, "foreign").unwrap(),
+        Publication::OperationMissing
+    ));
     for _ in 0..2 {
         assert!(matches!(
-            tq.status(&attempt).expect("ход проверки"),
-            Outcome::Checking { .. }
+            tq.publisher().poll(&req, &operation_id).unwrap(),
+            Publication::Checking { .. }
         ));
-        assert!(
-            local::position(&state, ENTRY).expect("позиция").is_none(),
-            "позиция не двигается до исхода"
-        );
-        let err = publish_snapshot(&tq, None, &ids(&[(2, 20)]), 20)
-            .1
-            .expect_err("новая поставка до исхода запрещена");
-        assert!(format!("{err:#}").contains("status"));
+        assert!(start(&tq, 2).is_err());
+        assert!(local::position(dir.path(), ENTRY).unwrap().is_none());
     }
-    match tq.status(&attempt).expect("исход") {
-        Outcome::Accepted(p) => assert_eq!(p.batches, 1),
-        other => panic!("ожидался приём: {other:?}"),
-    }
+    assert!(matches!(
+        tq.publisher().poll(&req, &operation_id).unwrap(),
+        Publication::Published(_)
+    ));
+    assert_eq!(local::accepted(dir.path(), ENTRY).unwrap().len(), 1);
+    assert!(local::position(dir.path(), ENTRY).unwrap().is_none());
 }
 
-/// Один `id` целым, другой текстом в одной поставке: физическая схема ключа
-/// разъехалась бы, поэтому вся поставка отклоняется.
 #[test]
 fn mixed_id_kinds_in_one_batch_are_rejected() {
-    let dir = tempfile::tempdir().expect("временный каталог");
-    let state = dir.path().join("state");
-    let tq = open(&state);
-
-    let rows = vec![(Id::Int(1), 10), (Id::Text("a".to_string()), 20)];
-    match publish_snapshot(&tq, None, &rows, 20)
-        .1
-        .expect("исход получен")
-    {
-        Outcome::Rejected { reason, .. } => {
-            assert!(reason.contains("разные типы ключа"), "{reason}")
-        }
-        other => panic!("ожидался отказ: {other:?}"),
-    }
-    assert!(local::position(&state, ENTRY).expect("позиция").is_none());
+    let dir = tempfile::tempdir().unwrap();
+    let tq = open(dir.path());
+    let req = draft(&tq, 1, &[(Id::Int(1), 10), (Id::Text("a".into()), 20)]);
+    assert!(
+        matches!(tq.publisher().post(&req).unwrap(),Publication::Refused(Refusal::Rejected(reason)) if reason.contains("разные типы ключа"))
+    );
+    assert!(local::accepted(dir.path(), ENTRY).unwrap().is_empty());
 }
 
-/// Два писателя на один вход: второй получает ошибку, а не вторую поставку.
 #[test]
 fn second_writer_is_refused() {
-    let dir = tempfile::tempdir().expect("временный каталог");
-    let state = dir.path().join("state");
-    let first = open(&state);
-    window(&first); // блокировка входа взята
-
-    let second = open(&state);
-    let err = second
-        .overlap(&OverlapRequest {
-            entry: ENTRY.to_string(),
-            generation: None,
-            scope: WindowScope::All,
-        })
-        .expect_err("второй писатель не допускается");
-    let text = format!("{err:#}");
-    assert!(text.contains("другой писатель"), "{text}");
-
-    // После ухода первого писателя вход снова доступен.
-    drop(first);
-    assert!(window(&second).position.is_none());
+    let dir = tempfile::tempdir().unwrap();
+    let tq = open(dir.path());
+    let other = open(dir.path());
+    let guard = tq.checkpoints().lock(ENTRY).unwrap();
+    assert!(tq.checkpoints().lock(ENTRY).is_err());
+    assert!(other.checkpoints().lock(ENTRY).is_err());
+    drop(guard);
+    assert!(other.checkpoints().lock(ENTRY).is_ok());
 }
 
-/// Повторный `status` закрытой попытки не должен отпускать вход, пока открыт
-/// черновик следующей поставки: иначе второй писатель войдёт в активную работу.
 #[test]
-fn status_of_old_attempt_keeps_lock_of_open_draft() {
-    let dir = tempfile::tempdir().expect("временный каталог");
-    let state = dir.path().join("state");
-    let tq = open(&state);
-
-    let (first, out) = publish_snapshot(&tq, None, &ids(&[(1, 10)]), 10);
-    let accepted = match out.expect("первая поставка") {
-        Outcome::Accepted(p) => p,
-        other => panic!("ожидался приём: {other:?}"),
-    };
-
-    let draft = start(&tq, Some(accepted)).expect("черновик следующей поставки");
-    assert!(!entry_is_free(&state), "черновик держит вход");
-
-    // Повтор исхода прошлой попытки — чтение, а не завершение текущей работы.
-    assert!(matches!(
-        tq.status(&first).expect("повторный исход"),
-        Outcome::Accepted(_)
-    ));
-    assert!(
-        !entry_is_free(&state),
-        "вход отпущен при открытом черновике {}",
-        draft.attempt_id
-    );
+fn replay_of_old_attempt_keeps_lock_of_open_draft() {
+    let dir = tempfile::tempdir().unwrap();
+    let tq = open(dir.path());
+    let _guard = tq.checkpoints().lock(ENTRY).unwrap();
+    let req = draft(&tq, 1, &ids(&[(1, 10)]));
+    let receipt = published(&tq, &req);
+    let _draft = draft(&tq, 2, &ids(&[(2, 20)]));
+    assert_eq!(published(&tq, &req), receipt);
+    assert!(open(dir.path()).checkpoints().lock(ENTRY).is_err());
 }
 
-/// Номер поставки: прерванный черновик номер не тратит, опубликованный и
-/// отклонённый — тратит, его нельзя занять заново.
 #[test]
 fn batch_number_is_spent_only_by_publication() {
-    let dir = tempfile::tempdir().expect("временный каталог");
-    let state = dir.path().join("state");
-
-    let tq = open(&state);
-    let accepted = match publish_snapshot(&tq, None, &ids(&[(1, 10)]), 10)
-        .1
-        .expect("первая поставка")
-    {
-        Outcome::Accepted(p) => p,
-        other => panic!("ожидался приём: {other:?}"),
-    };
-    drop(tq);
-
-    let tq = open(&state).with_faults(
+    let dir = tempfile::tempdir().unwrap();
+    let tq = open(dir.path());
+    let req = draft(&tq, 1, &ids(&[(1, 10)]));
+    published(&tq, &req);
+    let tq = open(dir.path()).with_faults(
         ENTRY,
         Faults {
             reject_version: Some(2),
-            ..Faults::default()
+            ..Default::default()
         },
     );
-    let draft = start(&tq, Some(accepted.clone())).expect("черновик");
-    assert_eq!(draft.batch_id, "2");
-    tq.abort(&draft.attempt_id).expect("черновик прерван");
-
-    // Прерванный черновик ничего не опубликовал: номер свободен.
-    let again = start(&tq, Some(accepted.clone())).expect("черновик заново");
-    assert_eq!(again.batch_id, "2", "прерванный черновик не тратит номер");
-    tq.abort(&again.attempt_id).expect("черновик прерван");
-
-    match publish_snapshot(&tq, Some(accepted.clone()), &ids(&[(2, 20)]), 20)
-        .1
-        .expect("исход получен")
-    {
-        Outcome::Rejected { .. } => {}
-        other => panic!("ожидался отказ: {other:?}"),
-    }
-    drop(tq);
-
-    let tq = open(&state);
-    let next = start(&tq, Some(accepted)).expect("черновик после отказа");
-    assert_ne!(
-        next.batch_id, "2",
-        "номер опубликованной отклонённой поставки занят"
-    );
+    let p = start(&tq, 2).unwrap();
+    tq.input().abort(&p.attempt_id).unwrap();
+    let req = draft(&tq, 2, &ids(&[(2, 20)]));
+    assert_eq!(req.manifest.batch_id, 2);
+    assert!(matches!(
+        tq.publisher().post(&req).unwrap(),
+        Publication::Refused(_)
+    ));
+    assert!(tq.input().abort(&req.attempt_id).is_err());
+    assert!(start(&tq, 3).is_err());
+    assert!(start(&tq, 2).is_err());
+    assert_eq!(local::deliveries(dir.path(), ENTRY, 0).unwrap().len(), 1);
 }
 
-/// Блоки черновика потеряны после публикации: исход — отказ, позиция и
-/// принятые пары не меняются. Пропажу имитируем удалением каталога черновиков
-/// состояния, остальное состояние не трогаем.
 #[test]
 fn lost_draft_blocks_do_not_advance_position() {
-    let dir = tempfile::tempdir().expect("временный каталог");
-    let state = dir.path().join("state");
-    let tq = open(&state).with_faults(
+    let dir = tempfile::tempdir().unwrap();
+    let tq = open(dir.path()).with_faults(
         ENTRY,
         Faults {
-            drop_response: true,
-            ..Faults::default()
+            slow_check: 1,
+            ..Default::default()
         },
     );
-
-    let (attempt, out) = publish_snapshot(&tq, None, &ids(&[(1, 10)]), 10);
-    assert!(out.is_err(), "ответ потерян после публикации");
-    let drafts = state.join("drafts");
-    assert!(drafts.exists(), "черновик был записан");
-    std::fs::remove_dir_all(&drafts).expect("блоки поставки потеряны");
-
-    match tq.status(&attempt).expect("исход после потери блоков") {
-        Outcome::Rejected { reason, .. } => assert!(!reason.is_empty()),
-        other => panic!("принят неполный состав поставки: {other:?}"),
-    }
-    assert!(
-        local::position(&state, ENTRY).expect("позиция").is_none(),
-        "позиция не опережает приём"
-    );
-    assert!(local::accepted(&state, ENTRY).expect("пары").is_empty());
+    let req = draft(&tq, 1, &ids(&[(1, 10)]));
+    let Publication::Checking { operation_id } = tq.publisher().post(&req).unwrap() else {
+        panic!()
+    };
+    std::fs::remove_dir_all(dir.path().join("drafts")).unwrap();
+    tq.publisher().poll(&req, &operation_id).unwrap();
+    assert!(matches!(
+        tq.publisher().poll(&req, &operation_id).unwrap(),
+        Publication::Refused(Refusal::Rejected(_))
+    ));
+    assert!(local::accepted(dir.path(), ENTRY).unwrap().is_empty());
+    assert!(local::position(dir.path(), ENTRY).unwrap().is_none());
 }
 
-/// Второй процесс не решает чужую опубликованную попытку: пока первый `Local`
-/// держит вход, прямой `status` не берёт замок и ничего не принимает. После
-/// освобождения входа тот же вызов возвращает исход.
 #[test]
-fn status_from_second_local_waits_for_entry_lock() {
-    let dir = tempfile::tempdir().expect("временный каталог");
-    let state = dir.path().join("state");
-
-    let first = open(&state).with_faults(
+fn restart_waits_for_entry_lock_before_resolving_attempt() {
+    let dir = tempfile::tempdir().unwrap();
+    let tq = open(dir.path()).with_faults(
         ENTRY,
         Faults {
-            drop_response: true,
-            ..Faults::default()
+            slow_check: 1,
+            ..Default::default()
         },
     );
-    let (attempt, out) = publish_snapshot(&first, None, &ids(&[(1, 10)]), 10);
-    assert!(out.is_err(), "ответ потерян после публикации");
+    let guard = tq.checkpoints().lock(ENTRY).unwrap();
+    let req = draft(&tq, 1, &ids(&[(1, 10)]));
+    let Publication::Checking { operation_id } = tq.publisher().post(&req).unwrap() else {
+        panic!()
+    };
+    let pos = Position {
+        batches: 1,
+        binding: "previous".into(),
+        ..Default::default()
+    };
+    tq.checkpoints()
+        .save(
+            ENTRY,
+            0,
+            &Checkpoint {
+                position: None,
+                pending: Some(Pending::Frozen(Box::new(Frozen {
+                    coverage: Coverage::AllPairs,
+                    respond_async: false,
+                    request: req,
+                    operation_id: Some(operation_id),
+                    proposed: pos.clone(),
+                    refusal: None,
+                }))),
+            },
+        )
+        .unwrap();
+    let job = typeql_sync::config::from_source(
+        "return { ['raw.ORDERS'] = sync.json('absent'):full() }",
+        "test",
+    )
+    .unwrap()
+    .jobs
+    .remove(0);
+    let second = open(dir.path());
+    let run = || typeql_sync::engine::run(&second, &job).unwrap_err();
+    assert!(format!("{:#}", run()).contains("другой писатель"));
+    assert!(local::position(dir.path(), ENTRY).unwrap().is_none());
+    drop(guard);
+    assert!(format!("{:#}", run()).contains("привязк"));
+    let mut stored = local::position(dir.path(), ENTRY).unwrap().unwrap();
+    assert!(stored.receipt.take().is_some());
+    assert_eq!(stored, pos);
+    assert_eq!(local::accepted(dir.path(), ENTRY).unwrap().len(), 1);
+}
 
-    // Второй писатель видит занятый вход и не решает попытку за первого.
-    let second = open(&state);
-    let err = format!("{:#}", second.status(&attempt).expect_err("вход занят"));
-    assert!(err.contains("другой писатель"), "{err}");
-    assert!(
-        local::position(&state, ENTRY).expect("позиция").is_none(),
-        "чужая попытка не принята"
-    );
-
-    drop(first); // первый процесс ушёл, замок снят
-    match second.status(&attempt).expect("исход после освобождения") {
-        Outcome::Accepted(p) => assert_eq!(p.batches, 1),
-        other => panic!("ожидался приём: {other:?}"),
+#[test]
+fn same_pair_across_versions_or_deleted_rejects_all_parts() {
+    for other in [0, 2] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = contracts();
+        c.entries.get_mut(ENTRY).unwrap().branches.push(
+            serde_json::from_value(
+                serde_json::json!({"version":0,"schema_version":3,"table":"D","fields":[]}),
+            )
+            .unwrap(),
+        );
+        let tq = Local::open(dir.path(), c).unwrap();
+        let p = tq
+            .input()
+            .begin(&PrepareRequest {
+                entry: ENTRY.into(),
+                generation: 0,
+                batch_id: 1,
+                batch_revision: None,
+                branches: vec![1, other],
+            })
+            .unwrap();
+        let mut parts = Vec::new();
+        for f in &p.formats {
+            let values = if f.is_deleted() {
+                vec![]
+            } else {
+                vec![serde_json::json!(17)]
+            };
+            let b = physical::block(
+                f,
+                0,
+                vec![physical::row("1", &Id::Int(7), &Revision::Int(10), values)],
+            );
+            tq.input().write_part(&p.attempt_id, &b).unwrap();
+            parts.push(physical::part_summary(f, &[b]).unwrap());
+        }
+        let req = PublishRequest::new(ENTRY, 0, 1, p.attempt_id, parts).unwrap();
+        let reply = tq.publisher().post(&req).unwrap();
+        assert!(
+            matches!(reply,Publication::Refused(Refusal::RepeatedInBatch(ref p)) if *p == Pair::new(Id::Int(7), Revision::Int(10))),
+            "{reply:?}"
+        );
+        assert!(local::accepted(dir.path(), ENTRY).unwrap().is_empty());
     }
-    assert_eq!(local::accepted(&state, ENTRY).expect("пары").len(), 1);
+}
+
+#[test]
+fn fourth_batch_conflicts_with_superseded_second_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    let tq = open(dir.path());
+    for n in 1..=3 {
+        published(&tq, &draft(&tq, n, &ids(&[(7, n as i64)])));
+    }
+    let req = draft(&tq, 4, &ids(&[(7, 2)]));
+    assert!(
+        matches!(tq.publisher().post(&req).unwrap(),Publication::Refused(Refusal::Duplicate(pair)) if pair==Pair::new(Id::Int(7),Revision::Int(2)))
+    );
+    assert_eq!(local::accepted(dir.path(), ENTRY).unwrap().len(), 3);
+}
+
+#[test]
+fn restart_between_begin_and_checkpoint_and_during_abort() {
+    for missing in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let p = start(&open(dir.path()), 1).unwrap();
+        if missing {
+            std::fs::remove_dir(&p.root).unwrap();
+        }
+        let tq = open(dir.path());
+        assert_eq!(
+            tq.input()
+                .history(ENTRY, 0, HistoryQuery::AllPairs)
+                .unwrap()
+                .batches,
+            0
+        );
+        tq.input().abort(&p.attempt_id).unwrap();
+        assert!(!p.root.exists());
+        published(&tq, &draft(&tq, 1, &ids(&[(3, 9)])));
+    }
+}
+
+#[test]
+fn interrupted_commit_after_move_before_registry_is_completed_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let tq = open(dir.path()).with_faults(
+        ENTRY,
+        Faults {
+            slow_check: 1,
+            ..Default::default()
+        },
+    );
+    let req = draft(&tq, 1, &ids(&[(3, 9)]));
+    let Publication::Checking { operation_id } = tq.publisher().post(&req).unwrap() else {
+        panic!()
+    };
+    tq.publisher().poll(&req, &operation_id).unwrap();
+    let batch = dir.path().join("entries/raw.ORDERS/g0/batches/1");
+    std::fs::create_dir_all(&batch).unwrap();
+    std::fs::rename(
+        dir.path().join("drafts").join(&req.attempt_id),
+        batch.join("blocks"),
+    )
+    .unwrap();
+    let tq = open(dir.path());
+    assert!(
+        tq.input()
+            .history(ENTRY, 0, HistoryQuery::AllPairs)
+            .is_err()
+    );
+    let receipt = published(&tq, &req);
+    assert_eq!(receipt, published(&tq, &req));
+    assert_eq!(local::accepted(dir.path(), ENTRY).unwrap().len(), 1);
+    assert!(tq.input().confirm_cleared(&req).is_err());
 }

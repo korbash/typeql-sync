@@ -669,7 +669,7 @@ impl PgSource {
             bail!("{}: пустой `id`", self.label);
         }
         let pair = rec.pair();
-        if !self.batch_revision && (sink.known(&pair) || !local.insert(pair)) {
+        if !self.batch_revision && (sink.known(&pair) || (!sink.full() && !local.insert(pair))) {
             return Ok(rec);
         }
         // Новая пара: только теперь разбираем полезные поля.

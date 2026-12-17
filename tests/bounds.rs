@@ -13,7 +13,6 @@ fn pos(b: Option<Revision>, h: Option<Revision>) -> Position {
     Position {
         b,
         h,
-        snapshot_done: true,
         ..Position::default()
     }
 }
@@ -170,7 +169,6 @@ fn max_rollback_detected_against_previous_h() {
     assert_eq!(plan.lower, Some(Revision::Int(90)));
     assert_eq!(plan.fresh, Some(Revision::Int(110)));
     assert_eq!(plan.upper, Some(Revision::Int(120)));
-    assert_eq!(plan.kind, BatchKind::Delta);
 }
 
 #[test]
@@ -231,7 +229,7 @@ fn rows_bound() {
 }
 
 #[test]
-fn first_run_is_snapshot_without_lower_bound() {
+fn first_delta_without_lower_bound() {
     let plan = revision_plan(
         &incr(Overlap::Num(10)),
         None,
@@ -239,7 +237,6 @@ fn first_run_is_snapshot_without_lower_bound() {
         None,
     )
     .unwrap();
-    assert_eq!(plan.kind, BatchKind::Snapshot);
     assert_eq!(plan.lower, None);
     assert_eq!(plan.fresh, Some(Revision::Int(90)));
 }

@@ -111,7 +111,18 @@ pub fn check_table(table: &str, max_parts: usize) -> Result<()> {
 }
 
 #[cfg(feature = "http")]
+pub(crate) use web::check_url;
+#[cfg(feature = "http")]
 pub use web::{ClickHouse, Snowflake};
+
+#[derive(Debug)]
+pub(crate) struct NotExecuted(String);
+impl std::fmt::Display for NotExecuted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Snowflake: оператор не исполнен, {}", self.0)
+    }
+}
+impl std::error::Error for NotExecuted {}
 
 #[cfg(feature = "http")]
 mod web {
@@ -126,6 +137,7 @@ mod web {
     fn client() -> Result<reqwest::blocking::Client> {
         reqwest::blocking::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
             .user_agent(AGENT)
             .timeout(Duration::from_secs(120))
             .build()
@@ -137,9 +149,13 @@ mod web {
     }
 
     /// Адрес без строки параметров — пригоден для сообщений об ошибке.
-    fn check_url(raw: &str) -> Result<String> {
+    pub(crate) fn check_url(raw: &str) -> Result<String> {
         let url = reqwest::Url::parse(raw).map_err(|_| anyhow!("адрес назначения неразборчив"))?;
-        if url.query().is_some() || !url.username().is_empty() || url.password().is_some() {
+        if url.fragment().is_some()
+            || url.query().is_some()
+            || !url.username().is_empty()
+            || url.password().is_some()
+        {
             bail!("адрес назначения не должен содержать параметры или учётные данные");
         }
         let local = matches!(
@@ -317,6 +333,7 @@ mod web {
     // -----------------------------------------------------------------
 
     pub struct Snowflake {
+        context: Vec<(&'static str, String)>,
         base: String,
         token: String,
         warehouse: Option<String>,
@@ -335,6 +352,7 @@ mod web {
         ) -> Result<Snowflake> {
             check_table(table, 3)?;
             Ok(Snowflake {
+                context: vec![],
                 base: check_url(base)?,
                 token: token.to_string(),
                 warehouse,
@@ -355,7 +373,26 @@ mod web {
             })?;
             // Склад необязателен: у пользователя может быть склад по умолчанию.
             let warehouse = env_opt(&format!("{key}_WAREHOUSE"));
-            Snowflake::new(&base, &token, warehouse, table)
+            let mut db = Snowflake::new(&base, &token, warehouse, table)?;
+            for field in ["database", "schema", "role"] {
+                let name = format!("{key}_{}", field.to_ascii_uppercase());
+                let value = env_opt(&name).with_context(|| format!("нужна переменная {name}"))?;
+                db.context.push((field, value));
+            }
+            if let Some(seconds) = env_opt(&format!("{key}_TIMEOUT")) {
+                let seconds = seconds
+                    .parse::<u64>()
+                    .context("таймаут SQL API в секундах")?;
+                if !(1..=604800).contains(&seconds) {
+                    bail!("таймаут SQL API вне 1..604800")
+                }
+                db.wait = Duration::from_secs(seconds);
+            }
+            Ok(db)
+        }
+
+        pub(crate) fn timeout_secs(&self) -> u64 {
+            self.wait.as_secs().max(1)
         }
 
         pub fn with_limits(mut self, limit: usize, wait: Duration) -> Self {
@@ -398,9 +435,12 @@ mod web {
         fn envelope(&self, arg: String) -> Value {
             let mut body = serde_json::json!({
                 "statement": self.statement(),
-                "timeout": 120,
+                "timeout": self.timeout_secs(),
                 "bindings": { "1": { "type": "TEXT", "value": arg } },
             });
+            for (name, value) in &self.context {
+                body[*name] = Value::from(value.clone());
+            }
             if let Some(w) = &self.warehouse {
                 body["warehouse"] = Value::from(w.clone());
             }
@@ -410,71 +450,205 @@ mod web {
         fn send(&self, mut arg: String, rows: usize) -> Result<()> {
             arg.push(']');
             let body = self.envelope(arg);
-            let url = format!("{}/api/v2/statements", self.base);
-            let resp = self
-                .client
-                .post(&url)
+            let text = self.execute(&body, None, false)?;
+            self.check_body(&text, rows)
+        }
+
+        // Для запросов хранилища неоднозначный или разбитый ответ не является
+        // доказательством записи. Чтение дельты запрашивает ограниченные страницы.
+        pub(crate) fn sql(
+            &self,
+            statement: &str,
+            args: &[&str],
+        ) -> Result<Vec<Vec<Option<String>>>> {
+            self.statement_data(statement, args, None)
+        }
+        pub(crate) fn statement_data(
+            &self,
+            statement: &str,
+            args: &[&str],
+            request: Option<(&str, bool)>,
+        ) -> Result<Vec<Vec<Option<String>>>> {
+            let mut body = self.envelope(String::new());
+            body["statement"] = Value::from(statement);
+            body["bindings"] = Value::Object(
+                args.iter()
+                    .enumerate()
+                    .map(|(i, a)| {
+                        (
+                            (i + 1).to_string(),
+                            serde_json::json!({"type":"TEXT","value":a}),
+                        )
+                    })
+                    .collect(),
+            );
+            if serde_json::to_vec(&body)?.len() > self.limit {
+                bail!("Snowflake: превышен предел тела SQL API")
+            }
+            let read = statement.trim_start().starts_with("SELECT")
+                || statement.trim_start().starts_with("WITH");
+            let text = self.execute(&body, request, read)?;
+            let v: Value = serde_json::from_str(&text)
+                .map_err(|_| anyhow!("Snowflake: повреждённый ответ SQL API"))?;
+            if v["code"] != "090001" {
+                bail!("Snowflake: SQL не подтверждён, {}", self.detail(&v))
+            }
+            let data: Vec<Vec<Option<String>>> = serde_json::from_value(v["data"].clone())
+                .map_err(|_| anyhow!("Snowflake: нет полных данных SQL API"))?;
+            let meta = &v["resultSetMetaData"];
+            if meta["numRows"]
+                .as_u64()
+                .is_some_and(|n| n != data.len() as u64)
+                || meta["partitionInfo"]
+                    .as_array()
+                    .is_some_and(|p| p.len() > 1)
+            {
+                bail!("Snowflake: неполный результат SQL API, уменьшите размер страницы");
+            }
+            Ok(data)
+        }
+
+        fn detail(&self, v: &Value) -> String {
+            let code = v["code"]
+                .as_str()
+                .filter(|s| s.len() <= 16 && s.bytes().all(|x| x.is_ascii_digit()))
+                .unwrap_or("?");
+            // message может дословно содержать SQL, привязки и значения полей.
+            let state = v["sqlState"]
+                .as_str()
+                .filter(|s| {
+                    s.len() == 5
+                        && s.bytes()
+                            .all(|c| c.is_ascii_digit() || c.is_ascii_uppercase())
+                })
+                .unwrap_or("?");
+            format!("код {code}, SQLSTATE {state}")
+        }
+
+        fn request(&self, method: reqwest::Method, url: &str) -> reqwest::blocking::RequestBuilder {
+            self.client
+                .request(method, url)
                 .bearer_auth(&self.token)
                 .header("X-Snowflake-Authorization-Token-Type", "OAUTH")
                 .header("User-Agent", AGENT)
                 .header("Accept", "application/json")
-                .json(&body)
-                .send()
-                .map_err(|_| anyhow!("Snowflake: запрос вставки {rows} строк не выполнен"))?;
-            let status = resp.status().as_u16();
-            let text = resp
-                .text()
-                .map_err(|_| anyhow!("Snowflake: ответ на вставку {rows} строк не дочитан"))?;
-            match status {
-                200 => self.check_body(&text, rows),
-                202 => {
-                    let handle = serde_json::from_str::<Value>(&text)
-                        .ok()
-                        .and_then(|v| v["statementHandle"].as_str().map(str::to_string))
-                        .ok_or_else(|| anyhow!("Snowflake принял запрос без statementHandle"))?;
-                    self.poll(&handle, rows)
-                }
-                _ => bail!("Snowflake ответил {status} на вставку {rows} строк"),
+                .timeout(self.wait)
+        }
+
+        fn failure(&self, status: u16, text: &str, initial: bool) -> anyhow::Error {
+            let value: Value = serde_json::from_str(text).unwrap_or_default();
+            let why = format!("HTTP {status}, {}", self.detail(&value));
+            if (initial && matches!(status, 400 | 401 | 403 | 429 | 503))
+                || (status == 422 && value["code"].is_string())
+            {
+                NotExecuted(why).into()
+            } else {
+                anyhow!("Snowflake: {why}")
             }
         }
 
-        fn poll(&self, handle: &str, rows: usize) -> Result<()> {
+        fn execute(
+            &self,
+            body: &Value,
+            request: Option<(&str, bool)>,
+            read: bool,
+        ) -> Result<String> {
+            let mut url = format!("{}/api/v2/statements", self.base);
+            if let Some((id, resume)) = request {
+                url.push_str(&format!("?requestId={id}"));
+                if resume {
+                    url.push_str("&retry=true")
+                }
+            }
+            let mut retries = 0;
+            loop {
+                let resp = self
+                    .request(reqwest::Method::POST, &url)
+                    .json(body)
+                    .send()
+                    .map_err(|e| {
+                        if e.is_connect() {
+                            anyhow::Error::new(NotExecuted("нет соединения до отправки".into()))
+                        } else {
+                            anyhow!("Snowflake: исход SQL-запроса неизвестен")
+                        }
+                    })?;
+                let status = resp.status().as_u16();
+                if read && matches!(status, 429 | 503) && retries < 2 {
+                    std::thread::sleep(Duration::from_millis(100 << retries));
+                    retries += 1;
+                    continue;
+                }
+                let text = resp
+                    .text()
+                    .map_err(|_| anyhow!("Snowflake: ответ на SQL-запрос не дочитан"))?;
+                return match status {
+                    200 => Ok(text),
+                    202 => {
+                        let v: Value =
+                            serde_json::from_str(&text).context("Snowflake: ответ 202")?;
+                        self.poll(
+                            v["statementHandle"]
+                                .as_str()
+                                .context("Snowflake принял запрос без statementHandle")?,
+                        )
+                    }
+                    _ => Err(self.failure(status, &text, true)),
+                };
+            }
+        }
+
+        fn poll(&self, handle: &str) -> Result<String> {
             if handle.is_empty()
                 || !handle
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
             {
-                bail!("Snowflake вернул недопустимый statementHandle");
+                bail!("Snowflake вернул недопустимый statementHandle")
             }
             let url = format!("{}/api/v2/statements/{handle}", self.base);
             let start = Instant::now();
-            loop {
-                let resp = self
-                    .client
-                    .get(&url)
-                    .bearer_auth(&self.token)
-                    .header("X-Snowflake-Authorization-Token-Type", "OAUTH")
-                    .header("User-Agent", AGENT)
-                    .header("Accept", "application/json")
-                    .send()
-                    .map_err(|_| anyhow!("Snowflake: запрос состояния вставки не выполнен"))?;
-                let status = resp.status().as_u16();
-                let text = resp
-                    .text()
-                    .map_err(|_| anyhow!("Snowflake: ответ о состоянии вставки не дочитан"))?;
-                match status {
-                    200 => return self.check_body(&text, rows),
-                    202 => {}
-                    _ => bail!("Snowflake ответил {status} на запрос состояния вставки"),
-                }
-                if start.elapsed() > self.wait {
-                    bail!(
-                        "Snowflake не подтвердил вставку {rows} строк за {} с",
-                        self.wait.as_secs()
+            let mut retries = 0;
+            let result = (|| -> Result<String> {
+                loop {
+                    let left = self.wait.saturating_sub(start.elapsed());
+                    if left.is_zero() {
+                        bail!(
+                            "Snowflake не подтвердил SQL-запрос за {} с",
+                            self.wait.as_secs()
+                        )
+                    }
+                    let resp = self
+                        .request(reqwest::Method::GET, &url)
+                        .timeout(left)
+                        .send()
+                        .map_err(|_| anyhow!("Snowflake: запрос статуса не выполнен"))?;
+                    let status = resp.status().as_u16();
+                    let text = resp
+                        .text()
+                        .map_err(|_| anyhow!("Snowflake: ответ о состоянии не дочитан"))?;
+                    match status {
+                        200 => return Ok(text),
+                        202 => {}
+                        429 | 503 if retries < 2 => retries += 1,
+                        _ => return Err(self.failure(status, &text, false)),
+                    }
+                    std::thread::sleep(
+                        Duration::from_millis(200).min(self.wait.saturating_sub(start.elapsed())),
                     );
                 }
-                std::thread::sleep(Duration::from_millis(200));
+            })();
+            if let Err(e) = &result
+                && !e.is::<NotExecuted>()
+            {
+                let cancel = self
+                    .request(reqwest::Method::POST, &format!("{url}/cancel"))
+                    .send();
+                if !cancel.is_ok_and(|r| r.status().as_u16() == 200) {
+                    return result.context("отмена Snowflake не подтверждена, исход неизвестен");
+                }
             }
+            result
         }
 
         /// Успех SQL API — код 090001. Если возвращено число записанных
@@ -484,9 +658,11 @@ mod web {
                 .map_err(|_| anyhow!("Snowflake вернул ответ не в формате JSON"))?;
             match v["code"].as_str() {
                 Some("090001") => {}
-                Some(code) => {
-                    let code: String = code.chars().take(16).collect();
-                    bail!("Snowflake отклонил вставку {rows} строк, код {code}");
+                Some(_) => {
+                    bail!(
+                        "Snowflake отклонил вставку {rows} строк, {}",
+                        self.detail(&v)
+                    );
                 }
                 None => bail!("Snowflake вернул ответ без кода выполнения"),
             }
